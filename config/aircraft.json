@@ -1,12 +1,10 @@
 [
-  "AirMed 1 AW139",
-  "AirMed 2 H145",
-  "AirMed 3 H135",
-  "C6507 AS65",
-  "C3180 LTJG Eamon B",
-  "C510 Citation Mustang",
-  "PC-12 NGX AirMed",
-  "King Air 350 AirMed",
-  "UH-60 Medical Evacuation",
-  "H145 Medevac"
+  "AirMed 10 | H145 | N217TX | XS85 San Antonio",
+  "AirMed 12 | H145 | N218TX | KCXO Conroe",
+  "AirMed 14 | H145 | N556TX | K11R Brenham",
+  "AirMed 16 | H145 | N555AM | KAUS Austin",
+  "AirMed 11 | H160 | N219TX | 59XS Temple",
+  "AirMed 13 | H160 | N220TX | KBMQ Burnet",
+  "AirMed 15 | H160 | N298AM | 3T5 La Grange",
+  "AirMed 17 | H160 | N297AM | KGLS Galveston"
 ]
