@@ -2,23 +2,31 @@
 
 ## /mission
 
-Generates a random matching mission from the Google Sheets.
+Pick the base/airport first, then the `type` field will autocomplete mission types from that base.
 
 Examples:
 
 ```text
-/mission type:random
-/mission type:MVA base:KCXO aircraft:AirMed 1 AW139 duration:Medium
-/mission type:Drowning base:KGLS aircraft:H145 Medevac
-/mission type:Stroke base:KAUS
+/mission base:KCXO type:random
+/mission base:KCXO type:Motor Vehicle Collision — High-Speed Rollover aircraft:AirMed 12 | H145 | N218TX | KCXO Conroe duration:Medium
+/mission base:KGLS type:Drowning / Near-Drowning
+/mission base:KAUS type:Stroke
 ```
 
 Parameters:
 
-- `type` — Required. Use `random` for any mission, or type part of the incident name.
-- `base` — Optional. Examples: `KBMQ`, `KCXO`, `KAUS`, `KGLS`, `11R`.
+- `base` — Required. Examples: `KBMQ`, `KCXO`, `KAUS`, `KGLS`, `11R`.
+- `type` — Optional. Use `random` or choose one of the mission types shown after selecting a base.
 - `aircraft` — Optional. Overrides the aircraft shown on the card.
 - `duration` — Optional. Short, Medium, or Long.
+
+## /missions
+
+Shows available mission IDs/types for one base.
+
+```text
+/missions base:KCXO
+```
 
 ## /missionid
 

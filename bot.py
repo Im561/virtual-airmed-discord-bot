@@ -3,7 +3,8 @@ Virtual Air Med Discord Mission Bot
 Reads HEMS/air-med missions from public Google Sheets and posts Discord mission cards.
 
 Commands:
-  /mission type:<incident type or random> base:<optional> aircraft:<optional> duration:<optional>
+  /mission base:<airport> type:<mission type or random> aircraft:<optional> duration:<optional>
+  /missions base:<airport>
   /missionid mission_id:<id>
   /sheetcheck
   /bases
@@ -475,6 +476,18 @@ class MissionStore:
         values = [mission.source_base, mission.base_name, mission.source_name]
         return any(value_matches_filter(v, needle) for v in values)
 
+    async def missions_for_base(self, base: Optional[str]) -> list[Mission]:
+        await self.refresh_if_needed()
+        return [
+            mission for mission in self._missions
+            if self._base_matches(mission, base)
+            and normalize_filter(mission.status) not in {"complete", "completed", "closed", "cancelled", "canceled", "done"}
+        ]
+
+    async def available_types(self, base: Optional[str]) -> list[str]:
+        missions = await self.missions_for_base(base)
+        return sorted({m.incident_type for m in missions if m.incident_type})
+
 
 store = MissionStore()
 
@@ -568,16 +581,23 @@ async def aircraft_autocomplete(interaction: discord.Interaction, current: str) 
 
 
 async def type_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    """Show mission types from the selected base/airport first.
+
+    Discord sends the current slash-command fields in interaction.namespace, so if the user
+    has already picked base:KCXO, this autocomplete only suggests KCXO missions.
+    """
+    selected_base = getattr(interaction.namespace, "base", None)
     try:
-        await store.refresh_if_needed()
+        known = await store.available_types(selected_base)
     except Exception:
-        pass
-    common = ["random", "MVA", "STEMI", "Stroke", "Drowning", "Burns", "Fall", "GSW", "Industrial", "Pediatric"]
-    known = sorted({m.incident_type for m in store.missions if m.incident_type})
-    seen = []
-    for item in common + known:
-        if item not in seen:
+        known = []
+
+    # Always keep random at the top so dispatch can grab any mission from that selected base.
+    seen: list[str] = []
+    for item in ["random"] + known:
+        if item and item not in seen:
             seen.append(item)
+
     needle = normalize_filter(current)
     choices = [item for item in seen if not needle or needle in normalize_filter(item)]
     return [app_commands.Choice(name=item[:100], value=item[:100]) for item in choices[:25]]
@@ -667,15 +687,15 @@ async def send_mission(interaction: discord.Interaction, mission: Mission, reque
         await interaction.followup.send(msg)
 
 
-@app_commands.command(name="mission", description="Generate a mission based on type, aircraft, and optional base")
+@app_commands.command(name="mission", description="Pick a base first, then choose one of that base's available mission types")
 @app_commands.rename(mission_type="type")
 @app_commands.describe(
-    mission_type="Incident type, like random, MVA, STEMI, Stroke, Drowning, Burns, etc.",
-    base="Optional base/sheet, like KBMQ, KCXO, KAUS, KGLS, or 11R",
+    base="Base/airport first: KBMQ, KCXO, KAUS, KGLS, or 11R",
+    mission_type="Mission type from that base, or random",
     aircraft="Optional aircraft to display on the mission card",
     duration="Optional duration filter: Short, Medium, or Long",
 )
-@app_commands.autocomplete(mission_type=type_autocomplete, base=base_autocomplete, aircraft=aircraft_autocomplete)
+@app_commands.autocomplete(base=base_autocomplete, mission_type=type_autocomplete, aircraft=aircraft_autocomplete)
 @app_commands.choices(duration=[
     app_commands.Choice(name="Short", value="Short"),
     app_commands.Choice(name="Medium", value="Medium"),
@@ -683,27 +703,54 @@ async def send_mission(interaction: discord.Interaction, mission: Mission, reque
 ])
 async def mission_cmd(
     interaction: discord.Interaction,
-    mission_type: str,
-    base: Optional[str] = None,
+    base: str,
+    mission_type: Optional[str] = "random",
     aircraft: Optional[str] = None,
     duration: Optional[str] = None,
 ) -> None:
     await interaction.response.defer(thinking=True)
     try:
-        matches = await store.search(mission_type, base, aircraft, duration)
+        matches = await store.search(mission_type or "random", base, aircraft, duration)
     except Exception as exc:
         await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`")
         return
 
     if not matches:
+        available = await store.available_types(base)
+        preview = "\n".join(f"• {short(t, 80)}" for t in available[:12]) or "No available missions found for that base."
         msg = (
-            "No mission matched those filters. Try `/mission type:random`, or run `/sheetcheck` to see what loaded."
+            f"No mission matched those filters for `{base}`. Try `/mission base:{base} type:random`, "
+            f"or pick one of these available mission types:\n{preview}"
         )
-        await interaction.followup.send(msg)
+        await interaction.followup.send(msg, ephemeral=True)
         return
 
     chosen = random.choice(matches)
     await send_mission(interaction, chosen, requested_aircraft=aircraft)
+
+
+@app_commands.command(name="missions", description="Show available missions for a selected base/airport")
+@app_commands.describe(base="Base/airport to check: KBMQ, KCXO, KAUS, KGLS, or 11R")
+@app_commands.autocomplete(base=base_autocomplete)
+async def missions_cmd(interaction: discord.Interaction, base: str) -> None:
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    try:
+        missions = await store.missions_for_base(base)
+    except Exception as exc:
+        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
+        return
+
+    if not missions:
+        await interaction.followup.send(f"No active missions found for `{base}`. Run `/sheetcheck` to see what loaded.", ephemeral=True)
+        return
+
+    lines = [f"**Available missions for `{base}`:**"]
+    for mission in missions[:25]:
+        lines.append(f"• `{mission.mission_id}` — {short(mission.incident_type, 75)}")
+    if len(missions) > 25:
+        lines.append(f"…and {len(missions) - 25} more. Use `/mission base:{base} type:random` or start typing in the `type` field.")
+
+    await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
 @app_commands.command(name="missionid", description="Display one specific mission by mission ID, like KBMQ-1 or KCXO-3")
@@ -765,6 +812,7 @@ async def reload_cmd(interaction: discord.Interaction) -> None:
 
 
 bot.tree.add_command(mission_cmd)
+bot.tree.add_command(missions_cmd)
 bot.tree.add_command(mission_id_cmd)
 bot.tree.add_command(sheetcheck_cmd)
 bot.tree.add_command(bases_cmd)
