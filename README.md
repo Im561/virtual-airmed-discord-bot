@@ -1,6 +1,6 @@
 # Virtual Air Med Discord Mission Bot
 
-This bot creates Discord air-med mission cards from your Google Sheets.
+This bot creates Discord air-med mission cards from your Google Sheets. The current command flow is base/airport first, then the mission type dropdown filters to missions available at that base.
 
 It is already configured for these five sheets:
 
@@ -105,9 +105,9 @@ That should show how many missions loaded from each sheet.
 Then try:
 
 ```text
-/mission type:random
-/mission type:MVA base:KCXO aircraft:AirMed 1 AW139 duration:Medium
-/mission type:Drowning base:KGLS aircraft:H145 Medevac
+/mission base:KCXO type:random
+/mission base:KCXO type:Motor Vehicle Collision — High-Speed Rollover
+/missions base:KCXO
 /missionid mission_id:KBMQ-1
 ```
 
@@ -248,3 +248,22 @@ config/bases.json
 ### The mission is too long
 
 Discord embeds have limits. The bot automatically puts the main briefing in the embed and sends overflow injury/rationale text as follow-up messages.
+
+
+## Airport-first mission flow
+
+Use the base first, then select an available type:
+
+```text
+/mission base:KAUS type:random
+/mission base:KCXO type:MVA / Crash
+/mission base:KGLS type:Drowning / Water Rescue
+```
+
+The bot now supports broad mission categories, so `MVA / Crash` can match rows written as `MVC`, `Motor Vehicle Collision`, `Rollover`, `Head-On Collision`, etc.
+
+After editing Google Sheets, run:
+
+```text
+/reloadmissions
+```
