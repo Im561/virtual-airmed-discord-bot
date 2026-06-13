@@ -1,0 +1,777 @@
+"""
+Virtual Air Med Discord Mission Bot
+Reads HEMS/air-med missions from public Google Sheets and posts Discord mission cards.
+
+Commands:
+  /mission type:<incident type or random> base:<optional> aircraft:<optional> duration:<optional>
+  /missionid mission_id:<id>
+  /sheetcheck
+  /bases
+  /reloadmissions
+
+Made for Google Sheets that look like:
+  # | Incident Type | Location | Coordinates (DMS) | Patients | Injuries / Complaints | Recommended Transport Destination | Clinical Rationale
+or:
+  # | Incident Type | Location | Coordinates (DMS) | Patients | Patient Injuries / Presentation | Transport Destination | Transport Rationale | Status
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import logging
+import math
+import os
+import random
+import re
+import textwrap
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote_plus
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+from dotenv import load_dotenv
+import requests
+
+try:
+    from staticmap import CircleMarker, Line, StaticMap
+except Exception:  # pragma: no cover - handled at runtime
+    StaticMap = None
+    CircleMarker = None
+    Line = None
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_DIR = BASE_DIR / "config"
+load_dotenv(BASE_DIR / ".env")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("virtual-airmed-bot")
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+GUILD_ID = os.getenv("DISCORD_GUILD_ID", "").strip()
+CACHE_SECONDS = int(os.getenv("CACHE_SECONDS", "300"))
+BOT_BRAND_NAME = os.getenv("BOT_BRAND_NAME", "Virtual Air Med").strip()
+ACARS_REMINDER = os.getenv("ACARS_REMINDER", "Don't forget to start your ACARS!").strip()
+FLIGHT_PLAN_RMK = os.getenv("FLIGHT_PLAN_RMK", "Medical Evacuation, vSO - Virtual Air Med").strip()
+DEFAULT_AIRCRAFT = os.getenv("DEFAULT_AIRCRAFT", "AirMed 1 AW139").strip()
+MAP_ENABLED = os.getenv("MAP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "y"}
+
+PUBLIC_CSV_URL = "https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={tab}"
+
+# -----------------------------
+# Config loading
+# -----------------------------
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.exists():
+            with path.open("r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as exc:
+        log.warning("Could not load %s: %s", path, exc)
+    return default
+
+
+SHEETS_CONFIG = load_json(CONFIG_DIR / "sheets.json", [])
+BASES_CONFIG = load_json(CONFIG_DIR / "bases.json", {})
+HOSPITALS_CONFIG = load_json(CONFIG_DIR / "hospitals.json", {})
+AIRCRAFT_CHOICES = load_json(CONFIG_DIR / "aircraft.json", [
+    "AirMed 1 AW139",
+    "AirMed 2 H145",
+    "AirMed 3 H135",
+    "C6507 AS65",
+    "C510 Cessna Citation Mustang",
+])
+
+
+# -----------------------------
+# Data model and helpers
+# -----------------------------
+
+FIELD_ALIASES = {
+    "number": ["#", "id", "mission", "missionid", "mission id", "number"],
+    "incident_type": ["incident type", "type", "title", "scene type"],
+    "location": ["location", "incident location", "scene", "scene location", "lz", "landing zone"],
+    "coordinates": ["coordinates (dms)", "coordinates", "coord", "coords", "incident coords", "incident coordinates"],
+    "patients": ["patients", "patient count", "pt count"],
+    "injuries": ["patient injuries / presentation", "injuries / complaints", "injuries", "complaints", "patient presentation", "injury details"],
+    "destination": ["transport destination", "recommended transport destination", "hospital", "destination", "receiving hospital"],
+    "helipad": ["faa helipad id", "hospital pad", "helipad", "destination pad", "pad"],
+    "rationale": ["transport rationale", "clinical rationale", "rationale", "why", "destination rationale"],
+    "assigned_to": ["assigned to", "pilot", "crew", "assigned"],
+    "discord_user_id": ["discord user id", "discord id", "user id"],
+    "status": ["status", "mission status"],
+    "priority": ["priority", "priority level"],
+    "aircraft": ["aircraft", "assigned aircraft"],
+    "base": ["base", "base airport", "departure", "takeoff airport", "departure airport"],
+    "duration": ["duration", "length"],
+    "return_airport": ["return airport", "return", "rtb", "rtb airport"],
+}
+
+
+def clean_header(value: str) -> str:
+    value = (value or "").strip().lower()
+    value = re.sub(r"\s+", " ", value)
+    return value
+
+
+def row_get(row: dict[str, str], canonical: str, default: str = "") -> str:
+    aliases = FIELD_ALIASES.get(canonical, [canonical])
+    normalized_map = {clean_header(k): v for k, v in row.items()}
+    for alias in aliases:
+        if clean_header(alias) in normalized_map:
+            return str(normalized_map[clean_header(alias)] or "").strip()
+    return default
+
+
+def compact_spaces(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def short(text: str, limit: int) -> str:
+    text = compact_spaces(text)
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def normalize_filter(text: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def value_matches_filter(value: str, needle: Optional[str]) -> bool:
+    n = normalize_filter(needle)
+    if not n or n in {"any", "all", "random", "none"}:
+        return True
+    v = normalize_filter(value)
+    if not v:
+        return False
+    return n in v or v in n
+
+
+DMS_RE = re.compile(
+    r"(?P<deg>-?\d+(?:\.\d+)?)\s*[°º]?\s*"
+    r"(?:(?P<min>\d+(?:\.\d+)?)\s*['’′])?\s*"
+    r"(?:(?P<sec>\d+(?:\.\d+)?)\s*(?:[\"”″]))?\s*"
+    r"(?P<hem>[NSEW])",
+    re.IGNORECASE,
+)
+
+DECIMAL_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
+
+
+def dms_to_decimal(deg: float, minutes: float, seconds: float, hem: str) -> float:
+    val = abs(float(deg)) + float(minutes or 0) / 60.0 + float(seconds or 0) / 3600.0
+    hem = hem.upper()
+    if hem in {"S", "W"}:
+        val *= -1
+    return round(val, 6)
+
+
+def parse_coords(text: str) -> tuple[Optional[float], Optional[float]]:
+    """Return (lat, lon) from decimal or DMS text."""
+    text = compact_spaces(text)
+    if not text:
+        return None, None
+
+    dec = DECIMAL_RE.search(text)
+    if dec:
+        try:
+            lat = float(dec.group(1))
+            lon = float(dec.group(2))
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                return round(lat, 6), round(lon, 6)
+        except ValueError:
+            pass
+
+    matches = list(DMS_RE.finditer(text))
+    lat = lon = None
+    for m in matches:
+        hem = m.group("hem").upper()
+        value = dms_to_decimal(
+            float(m.group("deg")),
+            float(m.group("min") or 0),
+            float(m.group("sec") or 0),
+            hem,
+        )
+        if hem in {"N", "S"}:
+            lat = value
+        elif hem in {"E", "W"}:
+            lon = value
+    return lat, lon
+
+
+def haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius_nm = 3440.065
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return radius_nm * c
+
+
+def duration_bucket(distance_nm: Optional[float]) -> str:
+    if distance_nm is None:
+        return "Medium"
+    if distance_nm < 12:
+        return "Short"
+    if distance_nm <= 28:
+        return "Medium"
+    return "Long"
+
+
+def priority_from_text(text: str, patient_count: str = "") -> str:
+    combined = f"{text} {patient_count}".lower()
+    emergency_terms = [
+        "arrest", "rosc", "gcs 3", "gcs 4", "gcs 5", "gcs 6", "shock", "bp 72", "bp 78",
+        "intubated", "amputation", "tension pneumo", "tourniquet", "hemorrhage", "burns", "drowning",
+        "pediatric", "stroke", "stemi", "ejected", "open-book", "flail chest",
+    ]
+    high_terms = ["fracture", "tbi", "trauma", "rollover", "mva", "collision", "fall", "gsw", "crush"]
+    if any(term in combined for term in emergency_terms):
+        return "Emergency"
+    if any(term in combined for term in high_terms):
+        return "High"
+    return "Routine"
+
+
+def priority_color(priority: str) -> int:
+    p = priority.lower()
+    if "emergency" in p:
+        return 0xED4245
+    if "high" in p or "urgent" in p:
+        return 0xFEE75C
+    return 0x57F287
+
+
+def priority_icon(priority: str) -> str:
+    p = priority.lower()
+    if "emergency" in p:
+        return "🔴"
+    if "high" in p or "urgent" in p:
+        return "🟠"
+    return "🟢"
+
+
+def hospital_lookup(destination: str) -> tuple[Optional[float], Optional[float]]:
+    key = normalize_filter(destination)
+    if not key:
+        return None, None
+    best = None
+    for name, coords in HOSPITALS_CONFIG.items():
+        n = normalize_filter(name)
+        if n and (n in key or key in n):
+            best = coords
+            break
+    if not best:
+        # More flexible partial matching for sheets that use en dashes, abbreviations, etc.
+        for name, coords in HOSPITALS_CONFIG.items():
+            words = [w for w in normalize_filter(name).split() if len(w) > 3]
+            if words and sum(1 for w in words if w in key) >= max(1, len(words) // 2):
+                best = coords
+                break
+    if isinstance(best, dict):
+        return best.get("lat"), best.get("lon")
+    return None, None
+
+
+@dataclass
+class Mission:
+    mission_id: str
+    source_name: str
+    source_base: str
+    base_name: str
+    base_lat: Optional[float]
+    base_lon: Optional[float]
+    incident_type: str
+    location: str
+    coordinates_text: str
+    incident_lat: Optional[float]
+    incident_lon: Optional[float]
+    patients: str
+    injuries: str
+    destination: str
+    helipad: str
+    rationale: str
+    assigned_to: str
+    discord_user_id: str
+    status: str
+    aircraft: str
+    return_airport: str
+    priority: str
+    distance_nm: Optional[float]
+    duration: str
+    raw: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def title(self) -> str:
+        return self.incident_type or f"Mission {self.mission_id}"
+
+
+# -----------------------------
+# Google Sheets fetching
+# -----------------------------
+
+
+class MissionStore:
+    def __init__(self) -> None:
+        self._missions: list[Mission] = []
+        self._last_fetch = 0.0
+        self._lock = asyncio.Lock()
+        self._last_error: Optional[str] = None
+
+    @property
+    def missions(self) -> list[Mission]:
+        return self._missions
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._last_error
+
+    async def refresh_if_needed(self, force: bool = False) -> None:
+        async with self._lock:
+            now = time.time()
+            if not force and self._missions and now - self._last_fetch < CACHE_SECONDS:
+                return
+            missions = await asyncio.to_thread(self._fetch_all)
+            self._missions = missions
+            self._last_fetch = time.time()
+            log.info("Loaded %s missions", len(missions))
+
+    def _fetch_all(self) -> list[Mission]:
+        missions: list[Mission] = []
+        errors: list[str] = []
+        for sheet in SHEETS_CONFIG:
+            try:
+                missions.extend(self._fetch_sheet(sheet))
+            except Exception as exc:
+                name = sheet.get("name", sheet.get("sheet_id", "unknown"))
+                errors.append(f"{name}: {exc}")
+                log.exception("Failed to fetch sheet %s", name)
+        self._last_error = " | ".join(errors) if errors else None
+        return missions
+
+    def _fetch_sheet(self, sheet: dict[str, Any]) -> list[Mission]:
+        sheet_id = sheet["sheet_id"]
+        tab = sheet.get("tab", "Sheet1")
+        url = PUBLIC_CSV_URL.format(sheet_id=sheet_id, tab=quote_plus(tab))
+        headers = {"User-Agent": "VirtualAirMedDiscordBot/1.0"}
+        response = requests.get(url, headers=headers, timeout=25)
+        response.raise_for_status()
+        text = response.text
+        if "<!DOCTYPE html" in text[:200].lower() or "JavaScript isn't enabled" in text[:500]:
+            raise RuntimeError("Google returned HTML instead of CSV. Make the sheet shared as 'Anyone with the link can view'.")
+
+        reader = csv.DictReader(io.StringIO(text))
+        parsed: list[Mission] = []
+        for idx, row in enumerate(reader, start=2):
+            if not row or all(not str(v or "").strip() for v in row.values()):
+                continue
+            mission = self._row_to_mission(sheet, row, idx)
+            if mission:
+                parsed.append(mission)
+        return parsed
+
+    def _row_to_mission(self, sheet: dict[str, Any], row: dict[str, str], row_number: int) -> Optional[Mission]:
+        incident_type = row_get(row, "incident_type")
+        location = row_get(row, "location")
+        coords_text = row_get(row, "coordinates")
+        if not incident_type and not location and not coords_text:
+            return None
+
+        mission_number = row_get(row, "number") or str(row_number - 1)
+        base_code = row_get(row, "base") or sheet.get("base", "")
+        base_key = sheet.get("base", base_code).upper()
+        base_info = BASES_CONFIG.get(base_key, {})
+        base_name = base_info.get("name") or sheet.get("base_name") or base_code or "Base"
+        base_lat = base_info.get("lat") or sheet.get("base_lat")
+        base_lon = base_info.get("lon") or sheet.get("base_lon")
+
+        incident_lat, incident_lon = parse_coords(coords_text)
+        distance = None
+        if all(v is not None for v in [base_lat, base_lon, incident_lat, incident_lon]):
+            distance = haversine_nm(float(base_lat), float(base_lon), float(incident_lat), float(incident_lon))
+
+        injuries = row_get(row, "injuries")
+        patients = row_get(row, "patients")
+        destination = row_get(row, "destination")
+        priority = row_get(row, "priority") or priority_from_text(f"{incident_type} {injuries}", patients)
+        duration = row_get(row, "duration") or duration_bucket(distance)
+        aircraft = row_get(row, "aircraft") or DEFAULT_AIRCRAFT
+        return_airport = row_get(row, "return_airport") or base_code or sheet.get("base", "")
+
+        return Mission(
+            mission_id=f"{base_key}-{mission_number}",
+            source_name=sheet.get("name", base_key),
+            source_base=base_key,
+            base_name=base_name,
+            base_lat=float(base_lat) if base_lat is not None else None,
+            base_lon=float(base_lon) if base_lon is not None else None,
+            incident_type=incident_type,
+            location=location,
+            coordinates_text=coords_text,
+            incident_lat=incident_lat,
+            incident_lon=incident_lon,
+            patients=patients,
+            injuries=injuries,
+            destination=destination,
+            helipad=row_get(row, "helipad"),
+            rationale=row_get(row, "rationale"),
+            assigned_to=row_get(row, "assigned_to"),
+            discord_user_id=row_get(row, "discord_user_id"),
+            status=row_get(row, "status"),
+            aircraft=aircraft,
+            return_airport=return_airport,
+            priority=priority,
+            distance_nm=distance,
+            duration=duration,
+            raw=row,
+        )
+
+    async def find_by_id(self, mission_id: str) -> Optional[Mission]:
+        await self.refresh_if_needed()
+        key = normalize_filter(mission_id).replace(" ", "")
+        for mission in self._missions:
+            mid = normalize_filter(mission.mission_id).replace(" ", "")
+            raw_num = normalize_filter(row_get(mission.raw, "number")).replace(" ", "")
+            if mid == key or raw_num == key:
+                return mission
+        return None
+
+    async def search(self, mission_type: Optional[str], base: Optional[str], aircraft: Optional[str], duration: Optional[str]) -> list[Mission]:
+        await self.refresh_if_needed()
+        results: list[Mission] = []
+        for mission in self._missions:
+            if not value_matches_filter(mission.incident_type, mission_type):
+                continue
+            if not self._base_matches(mission, base):
+                continue
+            if duration and not value_matches_filter(mission.duration, duration):
+                continue
+            # Aircraft is displayed. If your sheet has aircraft rows, this also filters them.
+            if aircraft and row_get(mission.raw, "aircraft") and not value_matches_filter(mission.aircraft, aircraft):
+                continue
+            status = normalize_filter(mission.status)
+            if status in {"complete", "completed", "closed", "cancelled", "canceled", "done"}:
+                continue
+            results.append(mission)
+        return results
+
+    def _base_matches(self, mission: Mission, base: Optional[str]) -> bool:
+        needle = normalize_filter(base)
+        if not needle or needle in {"any", "all", "random", "none"}:
+            return True
+        values = [mission.source_base, mission.base_name, mission.source_name]
+        return any(value_matches_filter(v, needle) for v in values)
+
+
+store = MissionStore()
+
+
+# -----------------------------
+# Map rendering
+# -----------------------------
+
+
+def build_map_image(mission: Mission) -> Optional[discord.File]:
+    if not MAP_ENABLED or StaticMap is None:
+        return None
+    if mission.base_lat is None or mission.base_lon is None or mission.incident_lat is None or mission.incident_lon is None:
+        return None
+    try:
+        m = StaticMap(700, 420, url_template="https://a.tile.openstreetmap.org/{z}/{x}/{y}.png")
+        base_point = (mission.base_lon, mission.base_lat)
+        incident_point = (mission.incident_lon, mission.incident_lat)
+        points = [base_point, incident_point]
+
+        m.add_marker(CircleMarker(base_point, "#3498db", 12))
+        m.add_marker(CircleMarker(incident_point, "#ed4245", 12))
+        m.add_line(Line([base_point, incident_point], "#ffffff", 3))
+
+        hospital_lat, hospital_lon = hospital_lookup(mission.destination)
+        if hospital_lat is not None and hospital_lon is not None:
+            hospital_point = (hospital_lon, hospital_lat)
+            m.add_marker(CircleMarker(hospital_point, "#57f287", 12))
+            m.add_line(Line([incident_point, hospital_point], "#ffffff", 3))
+            # Return to base line for the full mission flow.
+            m.add_line(Line([hospital_point, base_point], "#ffffff", 2))
+            points.append(hospital_point)
+
+        image = m.render(zoom=None)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        buffer.seek(0)
+        return discord.File(buffer, filename="mission_map.png")
+    except Exception as exc:
+        log.warning("Could not render map for %s: %s", mission.mission_id, exc)
+        return None
+
+
+# -----------------------------
+# Discord bot
+# -----------------------------
+
+
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+
+@bot.event
+async def on_ready() -> None:
+    log.info("Logged in as %s", bot.user)
+    try:
+        await store.refresh_if_needed(force=True)
+    except Exception:
+        log.exception("Initial mission load failed")
+
+
+@bot.event
+async def setup_hook() -> None:
+    if GUILD_ID:
+        guild = discord.Object(id=int(GUILD_ID))
+        bot.tree.copy_global_to(guild=guild)
+        synced = await bot.tree.sync(guild=guild)
+        log.info("Synced %s guild slash commands to %s", len(synced), GUILD_ID)
+    else:
+        synced = await bot.tree.sync()
+        log.info("Synced %s global slash commands", len(synced))
+
+
+async def base_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    choices = []
+    needle = normalize_filter(current)
+    for code, info in BASES_CONFIG.items():
+        label = f"{code} - {info.get('name', '')}".strip(" -")
+        if not needle or needle in normalize_filter(label):
+            choices.append(app_commands.Choice(name=label[:100], value=code))
+    return choices[:25]
+
+
+async def aircraft_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    needle = normalize_filter(current)
+    choices = []
+    for aircraft in AIRCRAFT_CHOICES:
+        if not needle or needle in normalize_filter(aircraft):
+            choices.append(app_commands.Choice(name=aircraft[:100], value=aircraft))
+    return choices[:25]
+
+
+async def type_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    try:
+        await store.refresh_if_needed()
+    except Exception:
+        pass
+    common = ["random", "MVA", "STEMI", "Stroke", "Drowning", "Burns", "Fall", "GSW", "Industrial", "Pediatric"]
+    known = sorted({m.incident_type for m in store.missions if m.incident_type})
+    seen = []
+    for item in common + known:
+        if item not in seen:
+            seen.append(item)
+    needle = normalize_filter(current)
+    choices = [item for item in seen if not needle or needle in normalize_filter(item)]
+    return [app_commands.Choice(name=item[:100], value=item[:100]) for item in choices[:25]]
+
+
+def make_embed(mission: Mission, requested_aircraft: Optional[str] = None) -> discord.Embed:
+    aircraft = requested_aircraft or mission.aircraft or DEFAULT_AIRCRAFT
+    priority = mission.priority or "Emergency"
+    embed = discord.Embed(
+        title=f"🚨 Mission Assignment: {mission.mission_id}",
+        color=priority_color(priority),
+    )
+
+    embed.add_field(name="Aircraft", value=short(aircraft, 100) or "TBD", inline=True)
+    embed.add_field(name="Base", value=short(mission.source_base or mission.base_name, 100) or "TBD", inline=True)
+    embed.add_field(name="Duration", value=short(mission.duration, 100) or "Medium", inline=True)
+
+    distance_text = f"{mission.distance_nm:.1f} NM" if mission.distance_nm is not None else "Distance unavailable"
+    embed.add_field(name="Priority Level", value=f"{priority_icon(priority)} {priority}", inline=True)
+    embed.add_field(name="Patients", value=short(mission.patients, 100) or "TBD", inline=True)
+    embed.add_field(name="Scene Distance", value=distance_text, inline=True)
+
+    objective_parts = [
+        f"Depart **{mission.source_base or mission.base_name}**.",
+        f"Proceed to **{mission.location or 'the incident location'}**.",
+    ]
+    if mission.coordinates_text:
+        objective_parts.append(f"Incident coordinates: **{mission.coordinates_text}**.")
+    if mission.destination:
+        hospital = mission.destination
+        if mission.helipad:
+            hospital += f" ({mission.helipad})"
+        objective_parts.append(f"Transport patient(s) to **{hospital}**.")
+    if mission.return_airport:
+        objective_parts.append(f"Return to **{mission.return_airport}** after patient transfer.")
+
+    embed.add_field(name="Objective", value="\n".join(objective_parts)[:1024], inline=False)
+
+    if mission.incident_type:
+        embed.add_field(name="Incident Type", value=short(mission.incident_type, 1024), inline=False)
+    if mission.injuries:
+        embed.add_field(name="Patient Injuries / Presentation", value=short(mission.injuries, 1024), inline=False)
+    if mission.rationale:
+        embed.add_field(name="Transport Rationale", value=short(mission.rationale, 1024), inline=False)
+
+    embed.add_field(
+        name="VATSIM Flight Plan Remarks (Item 18: RMK/)",
+        value=f"`{short(FLIGHT_PLAN_RMK, 200)}`",
+        inline=False,
+    )
+    embed.add_field(
+        name="Map Legend",
+        value="🟦 Blue Pin = Base / Return Airport\n🟥 Red Pin = Incident Location\n🟩 Green Pin = Hospital, when coordinates are known",
+        inline=False,
+    )
+    embed.set_footer(text=f"Good luck, pilot. {ACARS_REMINDER}")
+    return embed
+
+
+def split_long_mission_text(mission: Mission) -> list[str]:
+    """Discord embeds are limited. This provides overflow details as follow-up messages."""
+    blocks = []
+    for label, value in [
+        ("Full Injuries / Presentation", mission.injuries),
+        ("Full Transport Rationale", mission.rationale),
+    ]:
+        value = compact_spaces(value)
+        if len(value) > 950:
+            blocks.append(f"**{label} — {mission.mission_id}**\n" + value)
+    messages: list[str] = []
+    for block in blocks:
+        wrapped = textwrap.wrap(block, width=1900, replace_whitespace=False, drop_whitespace=False)
+        messages.extend(wrapped)
+    return messages[:4]
+
+
+async def send_mission(interaction: discord.Interaction, mission: Mission, requested_aircraft: Optional[str] = None) -> None:
+    embed = make_embed(mission, requested_aircraft=requested_aircraft)
+    map_file = await asyncio.to_thread(build_map_image, mission)
+    if map_file:
+        embed.set_image(url="attachment://mission_map.png")
+        await interaction.followup.send(embed=embed, file=map_file)
+    else:
+        await interaction.followup.send(embed=embed)
+
+    for msg in split_long_mission_text(mission):
+        await interaction.followup.send(msg)
+
+
+@app_commands.command(name="mission", description="Generate a mission based on type, aircraft, and optional base")
+@app_commands.rename(mission_type="type")
+@app_commands.describe(
+    mission_type="Incident type, like random, MVA, STEMI, Stroke, Drowning, Burns, etc.",
+    base="Optional base/sheet, like KBMQ, KCXO, KAUS, KGLS, or 11R",
+    aircraft="Optional aircraft to display on the mission card",
+    duration="Optional duration filter: Short, Medium, or Long",
+)
+@app_commands.autocomplete(mission_type=type_autocomplete, base=base_autocomplete, aircraft=aircraft_autocomplete)
+@app_commands.choices(duration=[
+    app_commands.Choice(name="Short", value="Short"),
+    app_commands.Choice(name="Medium", value="Medium"),
+    app_commands.Choice(name="Long", value="Long"),
+])
+async def mission_cmd(
+    interaction: discord.Interaction,
+    mission_type: str,
+    base: Optional[str] = None,
+    aircraft: Optional[str] = None,
+    duration: Optional[str] = None,
+) -> None:
+    await interaction.response.defer(thinking=True)
+    try:
+        matches = await store.search(mission_type, base, aircraft, duration)
+    except Exception as exc:
+        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`")
+        return
+
+    if not matches:
+        msg = (
+            "No mission matched those filters. Try `/mission type:random`, or run `/sheetcheck` to see what loaded."
+        )
+        await interaction.followup.send(msg)
+        return
+
+    chosen = random.choice(matches)
+    await send_mission(interaction, chosen, requested_aircraft=aircraft)
+
+
+@app_commands.command(name="missionid", description="Display one specific mission by mission ID, like KBMQ-1 or KCXO-3")
+@app_commands.describe(mission_id="Mission ID shown by the bot, example KBMQ-1")
+async def mission_id_cmd(interaction: discord.Interaction, mission_id: str) -> None:
+    await interaction.response.defer(thinking=True)
+    mission = await store.find_by_id(mission_id)
+    if not mission:
+        await interaction.followup.send("I couldn't find that mission ID. Run `/sheetcheck` and use one of the IDs shown there.")
+        return
+    await send_mission(interaction, mission)
+
+
+@app_commands.command(name="sheetcheck", description="Check whether the bot can read the connected Google Sheets")
+async def sheetcheck_cmd(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    try:
+        await store.refresh_if_needed(force=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Sheet load failed: `{exc}`", ephemeral=True)
+        return
+
+    by_base: dict[str, int] = {}
+    examples: list[str] = []
+    for m in store.missions:
+        by_base[m.source_base] = by_base.get(m.source_base, 0) + 1
+        if len(examples) < 10:
+            examples.append(f"`{m.mission_id}` — {short(m.incident_type, 60)}")
+
+    lines = [f"Loaded **{len(store.missions)}** missions."]
+    if by_base:
+        lines.append("\n**By base/sheet:**")
+        for base_code, count in sorted(by_base.items()):
+            lines.append(f"• `{base_code}`: {count}")
+    if examples:
+        lines.append("\n**Example IDs:**")
+        lines.extend(f"• {item}" for item in examples)
+    if store.last_error:
+        lines.append(f"\n⚠️ Some sheets had errors: `{store.last_error}`")
+    await interaction.followup.send("\n".join(lines), ephemeral=True)
+
+
+@app_commands.command(name="bases", description="Show the configured Air Med bases")
+async def bases_cmd(interaction: discord.Interaction) -> None:
+    lines = ["**Configured bases:**"]
+    for code, info in BASES_CONFIG.items():
+        lines.append(f"• `{code}` — {info.get('name', 'Unnamed base')}")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@app_commands.command(name="reloadmissions", description="Force-reload the Google Sheets mission database")
+async def reload_cmd(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    try:
+        await store.refresh_if_needed(force=True)
+        await interaction.followup.send(f"Reloaded **{len(store.missions)}** missions.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Reload failed: `{exc}`", ephemeral=True)
+
+
+bot.tree.add_command(mission_cmd)
+bot.tree.add_command(mission_id_cmd)
+bot.tree.add_command(sheetcheck_cmd)
+bot.tree.add_command(bases_cmd)
+bot.tree.add_command(reload_cmd)
+
+
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise SystemExit("Missing DISCORD_TOKEN. Copy .env.example to .env and paste your bot token.")
+    bot.run(DISCORD_TOKEN)

@@ -1,0 +1,74 @@
+{
+  "Dell Seton Medical Center at UT – Austin": {
+    "lat": 30.2766,
+    "lon": -97.7336
+  },
+  "Dell Seton Medical Center at UT - Austin": {
+    "lat": 30.2766,
+    "lon": -97.7336
+  },
+  "Dell Children's Medical Center – Austin": {
+    "lat": 30.3039,
+    "lon": -97.7061
+  },
+  "Dell Children's Medical Center - Austin": {
+    "lat": 30.3039,
+    "lon": -97.7061
+  },
+  "St. David's Medical Center – Austin": {
+    "lat": 30.2894,
+    "lon": -97.7252
+  },
+  "St. David's Medical Center - Austin": {
+    "lat": 30.2894,
+    "lon": -97.7252
+  },
+  "Baylor Scott & White Medical Center – Temple": {
+    "lat": 31.0786,
+    "lon": -97.3651
+  },
+  "BSW Medical Center – Temple": {
+    "lat": 31.0786,
+    "lon": -97.3651
+  },
+  "Memorial Hermann–Texas Medical Center": {
+    "lat": 29.7106,
+    "lon": -95.3977
+  },
+  "Memorial Hermann-Texas Medical Center": {
+    "lat": 29.7106,
+    "lon": -95.3977
+  },
+  "Memorial Hermann The Woodlands Medical Center": {
+    "lat": 30.1743,
+    "lon": -95.4550
+  },
+  "Texas Children's Hospital–The Woodlands": {
+    "lat": 30.1749,
+    "lon": -95.4557
+  },
+  "Texas Children's Hospital-The Woodlands": {
+    "lat": 30.1749,
+    "lon": -95.4557
+  },
+  "UTMB Health Galveston": {
+    "lat": 29.3106,
+    "lon": -94.7753
+  },
+  "University of Texas Medical Branch": {
+    "lat": 29.3106,
+    "lon": -94.7753
+  },
+  "Houston Methodist Hospital": {
+    "lat": 29.7100,
+    "lon": -95.3991
+  },
+  "Texas Children's Hospital – Texas Medical Center": {
+    "lat": 29.7079,
+    "lon": -95.3987
+  },
+  "Texas Children's Hospital - Texas Medical Center": {
+    "lat": 29.7079,
+    "lon": -95.3987
+  }
+}
