@@ -1,55 +1,64 @@
 # Virtual Air Med Bot Commands
 
-## Simplest dispatch flow
-
-Use this when you want to avoid typing mission types entirely:
+## Main command
 
 ```text
-/dispatch base:KAUS
+/mission base:KAUS
+```
+
+This generates one random active mission from the selected base. No mission-type selection is needed anymore.
+
+You can optionally select an aircraft:
+
+```text
+/mission base:KAUS aircraft:"AirMed 16 | H145 | N555AM | KAUS Austin"
+```
+
+## Alternate dispatch command
+
+```text
 /dispatch base:KCXO
-/dispatch base:KGLS
 ```
 
-The bot will show a dropdown containing only missions that actually exist for that selected base. Pick a mission from the dropdown or choose random.
+This does the same thing as `/mission`: it generates a random mission from that base.
 
-## Base-first mission command
-
-```text
-/mission base:KAUS type:random
-/mission base:KAUS type:MVC – Rollover
-/mission base:KCXO type:STEMI — Cardiac Arrest
-```
-
-Pick the base/airport first. Then the `type` autocomplete will only show exact mission types from that base, plus `random`.
-
-Broad words like `MVA`, `Cardiac`, or `Drowning` still work if typed manually, but the dropdown stays clean and only shows actual mission names from the selected airport.
-
-## Show missions for a base
+## Show available missions
 
 ```text
 /missions base:KAUS
 ```
 
-Shows the missions currently loaded for that base.
+Shows active mission IDs for that base.
 
-## Specific mission
+## Load one exact mission
 
 ```text
-/missionid mission_id:KAUS-1
+/missionid mission_id:KAUS-4
 ```
 
-## Sheet check
+Displays a specific mission by ID.
+
+## Sheet test
 
 ```text
 /sheetcheck
 ```
 
-Checks how many missions loaded from each Google Sheet.
+Checks whether the bot can read the connected Google Sheets.
 
-## Reload after editing Google Sheets
+## Reload missions after editing sheets
 
 ```text
 /reloadmissions
 ```
 
-Use this after adding/editing rows in the Google Sheets if you do not want to wait for the cache to refresh.
+Forces the bot to refresh mission rows from Google Sheets immediately.
+
+## Flight plan links
+
+Every mission card now includes:
+
+- **Open VATSIM Prefile**
+- **Open SimBrief Dispatch**
+
+The mission card also shows copy-ready values for callsign, aircraft, DEP/DEST, route, and remarks. VATSIM still requires pilot review/submission. SimBrief opens with the mission details prefilled where supported.

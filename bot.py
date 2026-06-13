@@ -3,7 +3,8 @@ Virtual Air Med Discord Mission Bot
 Reads HEMS/air-med missions from public Google Sheets and posts Discord mission cards.
 
 Commands:
-  /mission base:<airport> type:<mission type or random> aircraft:<optional> duration:<optional>
+  /mission base:<airport> aircraft:<optional>
+  /dispatch base:<airport> aircraft:<optional>
   /missions base:<airport>
   /missionid mission_id:<id>
   /sheetcheck
@@ -32,7 +33,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlencode
 
 import discord
 from discord import app_commands
@@ -718,9 +719,16 @@ def make_embed(mission: Mission, requested_aircraft: Optional[str] = None) -> di
     if mission.rationale:
         embed.add_field(name="Transport Rationale", value=short(mission.rationale, 1024), inline=False)
 
+    fp = build_flightplan_summary(mission, aircraft)
     embed.add_field(
-        name="VATSIM Flight Plan Remarks (Item 18: RMK/)",
-        value=f"`{short(FLIGHT_PLAN_RMK, 200)}`",
+        name="Quick Flight Plan",
+        value=(
+            f"**Callsign:** `{fp['callsign']}`\n"
+            f"**Aircraft:** `{fp['aircraft_type']}`\n"
+            f"**DEP/DEST:** `{fp['origin']}` → `{fp['destination']}`\n"
+            f"**Route:** `{short(fp['route'], 240)}`\n"
+            f"**RMK:** `{short(fp['remarks'], 240)}`"
+        ),
         inline=False,
     )
     embed.add_field(
@@ -730,6 +738,105 @@ def make_embed(mission: Mission, requested_aircraft: Optional[str] = None) -> di
     )
     embed.set_footer(text=f"Good luck, pilot. {ACARS_REMINDER}")
     return embed
+
+
+
+def safe_code(value: str, fallback: str = "ZZZZ") -> str:
+    """Return a VATSIM/SimBrief-friendly airport or helipad code."""
+    raw = compact_spaces(value).upper()
+    match = re.search(r"\b[A-Z0-9]{3,5}\b", raw)
+    if match:
+        return match.group(0)
+    return fallback
+
+
+def aircraft_identity(aircraft: Optional[str]) -> dict[str, str]:
+    """Parse aircraft strings like 'AirMed 10 | H145 | N217TX | XS85 San Antonio'."""
+    text_value = compact_spaces(aircraft or DEFAULT_AIRCRAFT)
+    parts = [compact_spaces(p) for p in text_value.split("|")]
+    display_call = parts[0] if parts else "AirMed"
+    aircraft_type = parts[1].upper().replace(" ", "") if len(parts) > 1 and parts[1] else "H145"
+    registration = ""
+    for part in parts:
+        if re.fullmatch(r"N[0-9A-Z]{2,6}", part.strip().upper()):
+            registration = part.strip().upper()
+            break
+    callsign = re.sub(r"[^A-Z0-9]", "", display_call.upper()) or (registration or "AIRMED")
+    return {
+        "display": text_value,
+        "callsign": callsign[:12],
+        "aircraft_type": aircraft_type[:10],
+        "registration": registration,
+    }
+
+
+def build_flightplan_summary(mission: Mission, requested_aircraft: Optional[str] = None) -> dict[str, str]:
+    """Build copy-ready flight plan details and quick-link values.
+
+    For HEMS training flights, the safest generic flight plan is a local/round-trip
+    mission: depart the base, route via the scene and receiving hospital, then return
+    to the base. The actual VATSIM/SimBrief pages still require pilot review.
+    """
+    aircraft = aircraft_identity(requested_aircraft or mission.aircraft)
+    origin = safe_code(mission.source_base or mission.base_name, "ZZZZ")
+    destination = safe_code(mission.return_airport or mission.source_base or mission.base_name, origin)
+    hospital_leg = ""
+    if mission.helipad:
+        hospital_leg = safe_code(mission.helipad, "")
+    if not hospital_leg and mission.destination:
+        # Use a text marker if there is no valid helipad/airport code.
+        hospital_leg = "HOSPITAL"
+    scene = "SCENE"
+    if mission.incident_lat is not None and mission.incident_lon is not None:
+        scene = f"SCENE({mission.incident_lat:.4f},{mission.incident_lon:.4f})"
+    route_parts = ["DCT", scene]
+    if hospital_leg:
+        route_parts += ["DCT", hospital_leg]
+    route_parts += ["DCT", destination]
+    route = " ".join(route_parts)
+    remarks_parts = [FLIGHT_PLAN_RMK]
+    if mission.location:
+        remarks_parts.append(f"SCENE {short(mission.location, 80)}")
+    if mission.coordinates_text:
+        remarks_parts.append(f"COORDS {mission.coordinates_text}")
+    if mission.destination:
+        remarks_parts.append(f"HOSP {short(mission.destination, 80)}")
+    return {
+        "origin": origin,
+        "destination": destination,
+        "route": route,
+        "remarks": " / ".join(p for p in remarks_parts if p),
+        "callsign": aircraft["callsign"],
+        "aircraft_type": aircraft["aircraft_type"],
+        "registration": aircraft["registration"],
+    }
+
+
+def simbrief_dispatch_url(mission: Mission, requested_aircraft: Optional[str] = None) -> str:
+    fp = build_flightplan_summary(mission, requested_aircraft)
+    params = {
+        "orig": fp["origin"],
+        "dest": fp["destination"],
+        "type": fp["aircraft_type"],
+        "callsign": fp["callsign"],
+        "route": fp["route"],
+        "cruise": "3000",
+        "units": "LBS",
+    }
+    if fp["registration"]:
+        params["reg"] = fp["registration"]
+    return "https://dispatch.simbrief.com/options/custom?" + urlencode(params)
+
+
+def vatsim_prefile_url() -> str:
+    return "https://my.vatsim.net/pilots/flightplan"
+
+
+class MissionLinksView(discord.ui.View):
+    def __init__(self, mission: Mission, requested_aircraft: Optional[str] = None):
+        super().__init__(timeout=None)
+        self.add_item(discord.ui.Button(label="Open VATSIM Prefile", url=vatsim_prefile_url(), emoji="📝"))
+        self.add_item(discord.ui.Button(label="Open SimBrief Dispatch", url=simbrief_dispatch_url(mission, requested_aircraft), emoji="🧭"))
 
 
 def split_long_mission_text(mission: Mission) -> list[str]:
@@ -751,12 +858,13 @@ def split_long_mission_text(mission: Mission) -> list[str]:
 
 async def send_mission(interaction: discord.Interaction, mission: Mission, requested_aircraft: Optional[str] = None) -> None:
     embed = make_embed(mission, requested_aircraft=requested_aircraft)
+    view = MissionLinksView(mission, requested_aircraft=requested_aircraft)
     map_file = await asyncio.to_thread(build_map_image, mission)
     if map_file:
         embed.set_image(url="attachment://mission_map.png")
-        await interaction.followup.send(embed=embed, file=map_file)
+        await interaction.followup.send(embed=embed, file=map_file, view=view)
     else:
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=embed, view=view)
 
     for msg in split_long_mission_text(mission):
         await interaction.followup.send(msg)
@@ -810,7 +918,7 @@ class MissionPickerView(discord.ui.View):
         self.add_item(MissionPickerSelect(missions, aircraft=aircraft))
 
 
-@app_commands.command(name="dispatch", description="Pick a base, then choose from actual available missions in a dropdown")
+@app_commands.command(name="dispatch", description="Generate a random active medevac mission from a selected base")
 @app_commands.describe(
     base="Base/airport: KBMQ, KCXO, KAUS, KGLS, or 11R",
     aircraft="Optional aircraft to display on the selected mission card",
@@ -821,7 +929,7 @@ async def dispatch_cmd(
     base: str,
     aircraft: Optional[str] = None,
 ) -> None:
-    await interaction.response.defer(thinking=True, ephemeral=True)
+    await interaction.response.defer(thinking=True)
     try:
         missions = await store.missions_for_base(base)
     except Exception as exc:
@@ -835,57 +943,33 @@ async def dispatch_cmd(
         )
         return
 
-    missions = sorted(missions, key=lambda m: normalize_filter(m.mission_id))
-    note = f"**{len(missions)} active missions for `{base}`**\nPick one from the dropdown below, or choose random."
-    if len(missions) > 24:
-        note += "\n\nShowing the first 24 missions plus random. Start typing in `/mission base:` if you need to search a specific type."
-
-    await interaction.followup.send(
-        note,
-        view=MissionPickerView(missions, aircraft=aircraft),
-        ephemeral=True,
-    )
+    chosen = random.choice(missions)
+    await send_mission(interaction, chosen, requested_aircraft=aircraft)
 
 
-@app_commands.command(name="mission", description="Pick a base first, then choose one of that base's available mission types")
-@app_commands.rename(mission_type="type")
+@app_commands.command(name="mission", description="Generate a random active medevac mission from a selected base")
 @app_commands.describe(
-    base="Base/airport first: KBMQ, KCXO, KAUS, KGLS, or 11R",
-    mission_type="Mission type from that base, or random",
+    base="Base/airport: KBMQ, KCXO, KAUS, KGLS, or 11R",
     aircraft="Optional aircraft to display on the mission card",
-    duration="Optional duration filter: Short, Medium, or Long",
 )
-@app_commands.autocomplete(base=base_autocomplete, mission_type=type_autocomplete, aircraft=aircraft_autocomplete)
-@app_commands.choices(duration=[
-    app_commands.Choice(name="Short", value="Short"),
-    app_commands.Choice(name="Medium", value="Medium"),
-    app_commands.Choice(name="Long", value="Long"),
-])
+@app_commands.autocomplete(base=base_autocomplete, aircraft=aircraft_autocomplete)
 async def mission_cmd(
     interaction: discord.Interaction,
     base: str,
-    mission_type: Optional[str] = "random",
     aircraft: Optional[str] = None,
-    duration: Optional[str] = None,
 ) -> None:
     await interaction.response.defer(thinking=True)
     try:
-        matches = await store.search(mission_type or "random", base, aircraft, duration)
+        matches = await store.missions_for_base(base)
     except Exception as exc:
-        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`")
+        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
         return
 
     if not matches:
-        base_missions = await store.missions_for_base(base)
-        if base_missions:
-            msg = (
-                f"That mission type is not available for `{base}`. "
-                f"Use `/dispatch base:{base}` to pick from actual missions at that base, "
-                f"or use `/mission base:{base} type:random`."
-            )
-        else:
-            msg = f"No active missions are loaded for `{base}`. Run `/sheetcheck` to verify the sheets."
-        await interaction.followup.send(msg, ephemeral=True)
+        await interaction.followup.send(
+            f"No active missions are loaded for `{base}`. Run `/sheetcheck` to verify the sheets.",
+            ephemeral=True,
+        )
         return
 
     chosen = random.choice(matches)
@@ -911,7 +995,7 @@ async def missions_cmd(interaction: discord.Interaction, base: str) -> None:
     for mission in missions[:25]:
         lines.append(f"• `{mission.mission_id}` — {short(mission.incident_type, 75)}")
     if len(missions) > 25:
-        lines.append(f"…and {len(missions) - 25} more. Use `/mission base:{base} type:random` or start typing in the `type` field.")
+        lines.append(f"…and {len(missions) - 25} more. Use `/mission base:{base}` to generate a random one.")
 
     await interaction.followup.send("\n".join(lines), ephemeral=True)
 
