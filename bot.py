@@ -73,6 +73,7 @@ DEFAULT_CRUISE_TAS = os.getenv("DEFAULT_CRUISE_TAS", "130").strip()
 DEFAULT_EET = os.getenv("DEFAULT_EET", "0100").strip()
 DEFAULT_FUEL_TIME = os.getenv("DEFAULT_FUEL_TIME", "0200").strip()
 MAP_ENABLED = os.getenv("MAP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "y"}
+MAX_BUTTON_URL_LEN = int(os.getenv("MAX_BUTTON_URL_LEN", "500"))
 
 PUBLIC_CSV_URL = "https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={tab}"
 
@@ -893,9 +894,46 @@ def build_flightplan_summary(mission: Mission, requested_aircraft: Optional[str]
     }
 
 
+def url_route(route: str) -> str:
+    """Keep button URLs small enough for Discord components."""
+    route = re.sub(r"SCENE\([^)]*\)", "SCENE", route or "DCT SCENE")
+    return short(route, 120)
+
+
+def vatsim_remarks_for_url(fp: dict[str, str]) -> str:
+    """Short remarks for URL prefill. Full remarks remain copy-ready in the Discord card."""
+    return short(fp.get("remarks", "MEDEVAC TRAINING"), 120)
+
+
+def build_url(base: str, params: dict[str, str], max_len: int = MAX_BUTTON_URL_LEN) -> str:
+    """Build a URL, progressively trimming optional fields if Discord would reject it."""
+    cleaned = {k: v for k, v in params.items() if v is not None and str(v) != ""}
+    url = base + urlencode(cleaned)
+    if len(url) <= max_len:
+        return url
+
+    # First shorten free-text fields.
+    if "remarks" in cleaned:
+        cleaned["remarks"] = short(str(cleaned["remarks"]), 80)
+    if "route" in cleaned:
+        cleaned["route"] = short(str(cleaned["route"]), 80)
+    url = base + urlencode(cleaned)
+    if len(url) <= max_len:
+        return url
+
+    # Then drop remarks; the Discord embed still shows copy-ready RMK text.
+    cleaned.pop("remarks", None)
+    url = base + urlencode(cleaned)
+    if len(url) <= max_len:
+        return url
+
+    # Last resort: keep only the fields most likely to be accepted by the target site.
+    essentials = {k: cleaned[k] for k in ["callsign", "flight_rules", "aircraft", "departure", "arrival", "altitude", "route", "orig", "dest", "type", "airline", "fltnum"] if k in cleaned}
+    return base + urlencode(essentials)
+
+
 def simbrief_dispatch_url(mission: Mission, requested_aircraft: Optional[str] = None) -> str:
     fp = build_flightplan_summary(mission, requested_aircraft)
-    # SimBrief accepts many fields via the custom dispatch URL. Unknown fields are ignored by SimBrief.
     params = {
         "orig": fp["origin"],
         "dest": fp["destination"],
@@ -903,52 +941,32 @@ def simbrief_dispatch_url(mission: Mission, requested_aircraft: Optional[str] = 
         "airline": fp["airline"],
         "fltnum": fp["fltnum"],
         "callsign": fp["callsign"],
-        "route": fp["route"],
+        "route": url_route(fp["route"]),
         "fl": fp["cruise_altitude"],
-        "cruise": fp["cruise_altitude"],
         "units": "LBS",
     }
     if fp["registration"]:
         params["reg"] = fp["registration"]
-    return "https://dispatch.simbrief.com/options/custom?" + urlencode(params)
+    return build_url("https://dispatch.simbrief.com/options/custom?", params)
 
 
 def vatsim_prefile_url(mission: Mission, requested_aircraft: Optional[str] = None) -> str:
-    """Return a VATSIM prefile URL with query parameters.
-
-    VATSIM still requires the pilot to review and submit, but the button now passes
-    the normal prefile fields in the URL instead of only opening a blank form.
-    """
+    """Return a short VATSIM prefile URL with autofill-style query parameters."""
     fp = build_flightplan_summary(mission, requested_aircraft)
     params = {
         "callsign": fp["callsign"],
         "flight_rules": fp["flight_rules"],
         "aircraft": fp["aircraft_type"],
         "aircraft_faa": fp["aircraft_type"],
-        "aircraft_short": fp["aircraft_type"],
         "departure": fp["origin"],
         "arrival": fp["destination"],
-        "alternate": "",
         "cruise_tas": fp["cruise_tas"],
         "altitude": fp["cruise_altitude"],
-        "deptime": "",
-        "enroute_time": fp["eet"],
-        "fuel_time": fp["fuel_time"],
-        "route": fp["route"],
-        "remarks": fp["remarks"],
+        "route": url_route(fp["route"]),
+        "remarks": vatsim_remarks_for_url(fp),
         "voice_rules": fp["voice_rules"],
     }
-    # A few common aliases are included because VATSIM/MyVATSIM front-end field names
-    # have changed over time. The page ignores unknown query keys.
-    params.update({
-        "dep": fp["origin"],
-        "arr": fp["destination"],
-        "origin": fp["origin"],
-        "destination": fp["destination"],
-        "cruise_alt": fp["cruise_altitude"],
-        "tas": fp["cruise_tas"],
-    })
-    return "https://my.vatsim.net/pilots/flightplan?" + urlencode(params)
+    return build_url("https://my.vatsim.net/pilots/flightplan?", params)
 
 
 class MissionLinksView(discord.ui.View):
@@ -976,14 +994,40 @@ def split_long_mission_text(mission: Mission) -> list[str]:
 
 
 async def send_mission(interaction: discord.Interaction, mission: Mission, requested_aircraft: Optional[str] = None) -> None:
+    """Send a mission card and never leave Discord stuck on 'thinking'."""
     embed = make_embed(mission, requested_aircraft=requested_aircraft)
-    view = MissionLinksView(mission, requested_aircraft=requested_aircraft)
-    map_file = await asyncio.to_thread(build_map_image, mission)
-    if map_file:
-        embed.set_image(url="attachment://mission_map.png")
-        await interaction.followup.send(embed=embed, file=map_file, view=view)
-    else:
-        await interaction.followup.send(embed=embed, view=view)
+    try:
+        view: Optional[discord.ui.View] = MissionLinksView(mission, requested_aircraft=requested_aircraft)
+    except Exception as exc:
+        log.exception("Could not build flight-plan buttons for %s", mission.mission_id)
+        view = None
+
+    async def _send_once(include_view: bool = True) -> None:
+        map_file = await asyncio.to_thread(build_map_image, mission)
+        if map_file:
+            embed.set_image(url="attachment://mission_map.png")
+            await interaction.followup.send(embed=embed, file=map_file, view=view if include_view else None)
+        else:
+            await interaction.followup.send(embed=embed, view=view if include_view else None)
+
+    try:
+        await _send_once(include_view=view is not None)
+    except discord.HTTPException as exc:
+        # Bad button URLs or component validation can make Discord reject the whole card.
+        # Send the mission without buttons instead of leaving the command hanging.
+        log.exception("Discord rejected the mission card with buttons for %s", mission.mission_id)
+        try:
+            await interaction.followup.send(
+                "Mission generated, but Discord rejected the flight-plan buttons. Posting the card without buttons.",
+                ephemeral=True,
+            )
+        except Exception:
+            pass
+        await _send_once(include_view=False)
+    except Exception as exc:
+        log.exception("Could not send mission %s", mission.mission_id)
+        await interaction.followup.send(f"Mission generated but failed to send: `{type(exc).__name__}: {exc}`", ephemeral=True)
+        return
 
     for msg in split_long_mission_text(mission):
         await interaction.followup.send(msg)
