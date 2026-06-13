@@ -3,8 +3,8 @@ Virtual Air Med Discord Mission Bot
 Reads HEMS/air-med missions from public Google Sheets and posts Discord mission cards.
 
 Commands:
-  /mission base:<airport> aircraft:<optional>
-  /dispatch base:<airport> aircraft:<optional>
+  /mission base:<airport> duration:<optional> aircraft:<optional>
+  /dispatch base:<airport> duration:<optional> aircraft:<optional>
   /missions base:<airport>
   /missionid mission_id:<id>
   /sheetcheck
@@ -65,6 +65,7 @@ BOT_BRAND_NAME = os.getenv("BOT_BRAND_NAME", "Virtual Air Med").strip()
 ACARS_REMINDER = os.getenv("ACARS_REMINDER", "Don't forget to start your ACARS!").strip()
 FLIGHT_PLAN_RMK = os.getenv("FLIGHT_PLAN_RMK", "Medical Evacuation, vSO - Virtual Air Med").strip()
 DEFAULT_AIRCRAFT = os.getenv("DEFAULT_AIRCRAFT", "AirMed 1 AW139").strip()
+CALLSIGN_PREFIX = os.getenv("CALLSIGN_PREFIX", "MEJ").strip().upper()
 MAP_ENABLED = os.getenv("MAP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "y"}
 
 PUBLIC_CSV_URL = "https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={tab}"
@@ -559,6 +560,12 @@ class MissionStore:
         missions = await self.missions_for_base(base)
         return sorted({m.incident_type for m in missions if m.incident_type})
 
+    async def available_durations(self, base: Optional[str]) -> list[str]:
+        missions = await self.missions_for_base(base)
+        order = {"short": 0, "medium": 1, "long": 2}
+        durations = {compact_spaces(m.duration) for m in missions if compact_spaces(m.duration)}
+        return sorted(durations, key=lambda d: order.get(d.lower(), 99))
+
 
 store = MissionStore()
 
@@ -651,6 +658,27 @@ async def aircraft_autocomplete(interaction: discord.Interaction, current: str) 
     return choices[:25]
 
 
+async def duration_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    """Show only random/available duration buckets for the selected base."""
+    selected_base = getattr(interaction.namespace, "base", None)
+    try:
+        known = await store.available_durations(selected_base)
+    except Exception:
+        known = ["Short", "Medium", "Long"]
+
+    seen: list[str] = []
+    for item in ["random"] + known:
+        if item and item not in seen:
+            seen.append(item)
+
+    needle = normalize_filter(current)
+    choices = []
+    for item in seen:
+        if not needle or needle in normalize_filter(item):
+            choices.append(app_commands.Choice(name=item[:100], value=item))
+    return choices[:25]
+
+
 async def type_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     """Only show exact mission types that exist for the selected base.
 
@@ -724,6 +752,7 @@ def make_embed(mission: Mission, requested_aircraft: Optional[str] = None) -> di
         name="Quick Flight Plan",
         value=(
             f"**Callsign:** `{fp['callsign']}`\n"
+            f"**Airline/Flight:** `{fp['airline']}{fp['fltnum']}`\n"
             f"**Aircraft:** `{fp['aircraft_type']}`\n"
             f"**DEP/DEST:** `{fp['origin']}` → `{fp['destination']}`\n"
             f"**Route:** `{short(fp['route'], 240)}`\n"
@@ -751,20 +780,38 @@ def safe_code(value: str, fallback: str = "ZZZZ") -> str:
 
 
 def aircraft_identity(aircraft: Optional[str]) -> dict[str, str]:
-    """Parse aircraft strings like 'AirMed 10 | H145 | N217TX | XS85 San Antonio'."""
+    """Parse aircraft strings and build Virtual Air Med MEJxxx callsigns.
+
+    Example aircraft string:
+      AirMed 10 | H145 | N217TX | XS85 San Antonio
+
+    Callsign result:
+      MEJ010
+    """
     text_value = compact_spaces(aircraft or DEFAULT_AIRCRAFT)
     parts = [compact_spaces(p) for p in text_value.split("|")]
     display_call = parts[0] if parts else "AirMed"
     aircraft_type = parts[1].upper().replace(" ", "") if len(parts) > 1 and parts[1] else "H145"
+
     registration = ""
     for part in parts:
         if re.fullmatch(r"N[0-9A-Z]{2,6}", part.strip().upper()):
             registration = part.strip().upper()
             break
-    callsign = re.sub(r"[^A-Z0-9]", "", display_call.upper()) or (registration or "AIRMED")
+
+    # Virtual Air Med uses MEJxxx. Pull the aircraft/unit number from AirMed 10, AirMed 12, etc.
+    number_match = re.search(r"(?:AIR\s*MED|AIRMED|MEJ)?\s*([0-9]{1,3})", display_call.upper())
+    if number_match:
+        fltnum = number_match.group(1).zfill(3)[-3:]
+    else:
+        fltnum = "001"
+    callsign = f"{CALLSIGN_PREFIX}{fltnum}"
+
     return {
         "display": text_value,
         "callsign": callsign[:12],
+        "airline": CALLSIGN_PREFIX[:3],
+        "fltnum": fltnum,
         "aircraft_type": aircraft_type[:10],
         "registration": registration,
     }
@@ -807,6 +854,8 @@ def build_flightplan_summary(mission: Mission, requested_aircraft: Optional[str]
         "route": route,
         "remarks": " / ".join(p for p in remarks_parts if p),
         "callsign": aircraft["callsign"],
+        "airline": aircraft.get("airline", CALLSIGN_PREFIX[:3]),
+        "fltnum": aircraft.get("fltnum", "001"),
         "aircraft_type": aircraft["aircraft_type"],
         "registration": aircraft["registration"],
     }
@@ -818,8 +867,11 @@ def simbrief_dispatch_url(mission: Mission, requested_aircraft: Optional[str] = 
         "orig": fp["origin"],
         "dest": fp["destination"],
         "type": fp["aircraft_type"],
+        "airline": fp["airline"],
+        "fltnum": fp["fltnum"],
         "callsign": fp["callsign"],
         "route": fp["route"],
+        "fl": "030",
         "cruise": "3000",
         "units": "LBS",
     }
@@ -918,27 +970,31 @@ class MissionPickerView(discord.ui.View):
         self.add_item(MissionPickerSelect(missions, aircraft=aircraft))
 
 
-@app_commands.command(name="dispatch", description="Generate a random active medevac mission from a selected base")
+@app_commands.command(name="dispatch", description="Generate a random active medevac mission from a selected base and optional duration")
 @app_commands.describe(
     base="Base/airport: KBMQ, KCXO, KAUS, KGLS, or 11R",
+    duration="Optional duration bucket: random, Short, Medium, or Long",
     aircraft="Optional aircraft to display on the selected mission card",
 )
-@app_commands.autocomplete(base=base_autocomplete, aircraft=aircraft_autocomplete)
+@app_commands.autocomplete(base=base_autocomplete, duration=duration_autocomplete, aircraft=aircraft_autocomplete)
 async def dispatch_cmd(
     interaction: discord.Interaction,
     base: str,
+    duration: Optional[str] = "random",
     aircraft: Optional[str] = None,
 ) -> None:
     await interaction.response.defer(thinking=True)
     try:
-        missions = await store.missions_for_base(base)
+        missions = await store.search(None, base, aircraft=None, duration=duration)
     except Exception as exc:
         await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
         return
 
     if not missions:
+        available = await store.available_durations(base)
+        extra = f" Available durations: {', '.join(available)}." if available else ""
         await interaction.followup.send(
-            f"No active missions are loaded for `{base}`. Run `/sheetcheck` to verify the sheets.",
+            f"No active `{duration}` missions are loaded for `{base}`.{extra} Try `/dispatch base:{base} duration:random`.",
             ephemeral=True,
         )
         return
@@ -947,27 +1003,31 @@ async def dispatch_cmd(
     await send_mission(interaction, chosen, requested_aircraft=aircraft)
 
 
-@app_commands.command(name="mission", description="Generate a random active medevac mission from a selected base")
+@app_commands.command(name="mission", description="Generate a random active medevac mission from a selected base and optional duration")
 @app_commands.describe(
     base="Base/airport: KBMQ, KCXO, KAUS, KGLS, or 11R",
+    duration="Optional duration bucket: random, Short, Medium, or Long",
     aircraft="Optional aircraft to display on the mission card",
 )
-@app_commands.autocomplete(base=base_autocomplete, aircraft=aircraft_autocomplete)
+@app_commands.autocomplete(base=base_autocomplete, duration=duration_autocomplete, aircraft=aircraft_autocomplete)
 async def mission_cmd(
     interaction: discord.Interaction,
     base: str,
+    duration: Optional[str] = "random",
     aircraft: Optional[str] = None,
 ) -> None:
     await interaction.response.defer(thinking=True)
     try:
-        matches = await store.missions_for_base(base)
+        matches = await store.search(None, base, aircraft=None, duration=duration)
     except Exception as exc:
         await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
         return
 
     if not matches:
+        available = await store.available_durations(base)
+        extra = f" Available durations: {', '.join(available)}." if available else ""
         await interaction.followup.send(
-            f"No active missions are loaded for `{base}`. Run `/sheetcheck` to verify the sheets.",
+            f"No active `{duration}` missions are loaded for `{base}`.{extra} Try `/mission base:{base} duration:random`.",
             ephemeral=True,
         )
         return
@@ -993,7 +1053,7 @@ async def missions_cmd(interaction: discord.Interaction, base: str) -> None:
 
     lines = [f"**Available missions for `{base}`:**"]
     for mission in missions[:25]:
-        lines.append(f"• `{mission.mission_id}` — {short(mission.incident_type, 75)}")
+        lines.append(f"• `{mission.mission_id}` — {short(mission.incident_type, 60)} ({mission.duration})")
     if len(missions) > 25:
         lines.append(f"…and {len(missions) - 25} more. Use `/mission base:{base}` to generate a random one.")
 

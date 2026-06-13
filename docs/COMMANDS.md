@@ -6,21 +6,44 @@
 /mission base:KAUS
 ```
 
-This generates one random active mission from the selected base. No mission-type selection is needed anymore.
+This generates one random active mission from the selected base. No mission-type selection is used anymore.
+
+## Duration option
+
+You can still filter by duration:
+
+```text
+/mission base:KAUS duration:Short
+/mission base:KAUS duration:Medium
+/mission base:KAUS duration:Long
+/mission base:KAUS duration:random
+```
+
+The duration dropdown only shows normal duration buckets and `random`.
+
+## Aircraft option
 
 You can optionally select an aircraft:
 
 ```text
-/mission base:KAUS aircraft:"AirMed 16 | H145 | N555AM | KAUS Austin"
+/mission base:KAUS duration:Medium aircraft:"AirMed 16 | H145 | N555AM | KAUS Austin"
+```
+
+The bot converts the AirMed unit number into a VATSIM-style callsign:
+
+```text
+AirMed 16 → MEJ016
+AirMed 10 → MEJ010
+AirMed 17 → MEJ017
 ```
 
 ## Alternate dispatch command
 
 ```text
-/dispatch base:KCXO
+/dispatch base:KCXO duration:Medium
 ```
 
-This does the same thing as `/mission`: it generates a random mission from that base.
+This does the same thing as `/mission`.
 
 ## Show available missions
 
@@ -28,7 +51,7 @@ This does the same thing as `/mission`: it generates a random mission from that 
 /missions base:KAUS
 ```
 
-Shows active mission IDs for that base.
+Shows active mission IDs for that base and their duration bucket.
 
 ## Load one exact mission
 
@@ -56,9 +79,11 @@ Forces the bot to refresh mission rows from Google Sheets immediately.
 
 ## Flight plan links
 
-Every mission card now includes:
+Every mission card includes:
 
 - **Open VATSIM Prefile**
 - **Open SimBrief Dispatch**
 
-The mission card also shows copy-ready values for callsign, aircraft, DEP/DEST, route, and remarks. VATSIM still requires pilot review/submission. SimBrief opens with the mission details prefilled where supported.
+The mission card also shows copy-ready values for callsign, aircraft, DEP/DEST, route, and remarks.
+
+VATSIM does not reliably accept prefilled flight plan fields through the URL, so the VATSIM button opens the prefile page and the pilot copies the values from Discord. SimBrief accepts more URL fields, so the bot sends origin, destination, aircraft type, airline/flight number, registration when available, and route text.
