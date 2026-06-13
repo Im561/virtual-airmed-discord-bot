@@ -77,6 +77,21 @@ Checks whether the bot can read the connected Google Sheets.
 
 Forces the bot to refresh mission rows from Google Sheets immediately.
 
+
+## Aviation weather check
+
+```text
+/wx icao:KAUS
+/wx icao:KCXO
+/wx icao:KGLS
+/wx icao:KBMQ
+/wx icao:11R
+```
+
+Returns a Discord embed with current METAR, TAF, and a quick decoded summary when the data includes wind, visibility, flight category, temperature/dewpoint, altimeter, and clouds.
+
+For airports without their own station, edit `config/wx_aliases.json` to point the base to a nearby METAR station.
+
 ## Flight plan links
 
 Every mission card includes:

@@ -74,8 +74,11 @@ DEFAULT_EET = os.getenv("DEFAULT_EET", "0100").strip()
 DEFAULT_FUEL_TIME = os.getenv("DEFAULT_FUEL_TIME", "0200").strip()
 MAP_ENABLED = os.getenv("MAP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "y"}
 MAX_BUTTON_URL_LEN = int(os.getenv("MAX_BUTTON_URL_LEN", "500"))
+WX_CACHE_SECONDS = int(os.getenv("WX_CACHE_SECONDS", "60"))
+WX_USER_AGENT = os.getenv("WX_USER_AGENT", "VirtualAirMedDiscordBot/1.0 contact=discord").strip()
 
 PUBLIC_CSV_URL = "https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={tab}"
+AVIATION_WEATHER_API = "https://aviationweather.gov/api/data"
 
 # -----------------------------
 # Config loading
@@ -102,6 +105,18 @@ AIRCRAFT_CHOICES = load_json(CONFIG_DIR / "aircraft.json", [
     "C6507 AS65",
     "C510 Cessna Citation Mustang",
 ])
+WX_STATION_ALIASES = load_json(CONFIG_DIR / "wx_aliases.json", {
+    "KBMQ": "KBMQ",
+    "KCXO": "KCXO",
+    "KAUS": "KAUS",
+    "KGLS": "KGLS",
+    "11R": "KCLL",
+    "K11R": "KCLL",
+    "BRENHAM": "KCLL",
+    "XS85": "KSAT",
+    "59XS": "KTPL",
+    "3T5": "3T5",
+})
 
 
 # -----------------------------
@@ -615,6 +630,184 @@ def build_map_image(mission: Mission) -> Optional[discord.File]:
         log.warning("Could not render map for %s: %s", mission.mission_id, exc)
         return None
 
+
+
+# -----------------------------
+# Aviation weather / WX helpers
+# -----------------------------
+
+WX_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def normalize_icao(value: str) -> str:
+    """Return a clean station code or configured alias for /wx."""
+    raw = re.sub(r"[^A-Za-z0-9]", "", (value or "").upper())
+    if not raw:
+        return ""
+    return str(WX_STATION_ALIASES.get(raw, raw)).upper()
+
+
+def raw_report_from_item(item: Any, report_type: str) -> str:
+    """Extract the raw METAR or TAF text from AWC JSON shapes."""
+    if isinstance(item, str):
+        return item.strip()
+    if not isinstance(item, dict):
+        return ""
+    keys = ["rawOb", "rawTAF", "raw_text", "rawText", "raw", "metar", "taf", "report"]
+    if report_type.lower() == "taf":
+        keys = ["rawTAF", "raw_taf", "taf", "rawText", "raw_text", "raw", "report"] + keys
+    for key in keys:
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def first_item(data: Any) -> Any:
+    if isinstance(data, list):
+        return data[0] if data else None
+    if isinstance(data, dict):
+        # GeoJSON-style responses sometimes place reports in features[].properties.
+        features = data.get("features")
+        if isinstance(features, list) and features:
+            props = features[0].get("properties") if isinstance(features[0], dict) else None
+            return props or features[0]
+        return data
+    return None
+
+
+def wx_fetch_json(endpoint: str, station: str) -> Any:
+    url = f"{AVIATION_WEATHER_API}/{endpoint}"
+    headers = {"User-Agent": WX_USER_AGENT or "VirtualAirMedDiscordBot/1.0"}
+    params = {"ids": station, "format": "json"}
+    response = requests.get(url, params=params, headers=headers, timeout=15)
+    if response.status_code == 204:
+        return []
+    response.raise_for_status()
+    return response.json()
+
+
+def fetch_wx(station: str) -> dict[str, Any]:
+    """Fetch METAR and TAF for an ICAO/station code from NOAA/AviationWeather."""
+    station = normalize_icao(station)
+    if not station:
+        raise ValueError("Missing ICAO/station code")
+
+    now = time.time()
+    cached = WX_CACHE.get(station)
+    if cached and now - cached[0] < WX_CACHE_SECONDS:
+        return cached[1]
+
+    metar_data = wx_fetch_json("metar", station)
+    taf_data = wx_fetch_json("taf", station)
+    metar_item = first_item(metar_data)
+    taf_item = first_item(taf_data)
+
+    result = {
+        "station": station,
+        "metar_item": metar_item or {},
+        "taf_item": taf_item or {},
+        "metar_raw": raw_report_from_item(metar_item, "metar"),
+        "taf_raw": raw_report_from_item(taf_item, "taf"),
+    }
+    WX_CACHE[station] = (now, result)
+    return result
+
+
+def wx_brief_from_metar(item: Any) -> str:
+    """Build a short decoded-ish summary from the JSON values when available."""
+    if not isinstance(item, dict):
+        return ""
+    bits: list[str] = []
+    station = item.get("icaoId") or item.get("station_id") or item.get("id")
+    obs_time = item.get("obsTime") or item.get("observation_time") or item.get("reportTime")
+    flt_cat = item.get("fltCat") or item.get("flight_category")
+    temp = item.get("temp") or item.get("temp_c")
+    dewp = item.get("dewp") or item.get("dewpoint_c")
+    wind_dir = item.get("wdir") or item.get("wind_dir_degrees")
+    wind_spd = item.get("wspd") or item.get("wind_speed_kt")
+    wind_gust = item.get("wgst") or item.get("wind_gust_kt")
+    vis = item.get("visib") or item.get("visibility_statute_mi")
+    altim = item.get("altim") or item.get("altimeter_in_hg")
+    clouds = item.get("clouds")
+
+    if station:
+        bits.append(f"Station `{station}`")
+    if obs_time:
+        bits.append(f"Obs `{obs_time}`")
+    if flt_cat:
+        bits.append(f"Category `{flt_cat}`")
+    if wind_dir is not None and wind_spd is not None:
+        wind = f"Wind `{wind_dir}°/{wind_spd}kt"
+        if wind_gust:
+            wind += f"G{wind_gust}"
+        wind += "`"
+        bits.append(wind)
+    if vis is not None:
+        bits.append(f"Vis `{vis}SM`")
+    if temp is not None:
+        if dewp is not None:
+            bits.append(f"Temp/Dew `{temp}/{dewp}°C`")
+        else:
+            bits.append(f"Temp `{temp}°C`")
+    if altim is not None:
+        bits.append(f"Altimeter `{altim}`")
+    if isinstance(clouds, list) and clouds:
+        cloud_parts = []
+        for c in clouds[:4]:
+            if isinstance(c, dict):
+                cover = c.get("cover") or c.get("type") or ""
+                base = c.get("base") or c.get("base_feet_agl") or ""
+                if cover or base:
+                    cloud_parts.append(f"{cover}{base}")
+        if cloud_parts:
+            bits.append("Clouds `" + ", ".join(cloud_parts) + "`")
+    return "\n".join(bits)
+
+
+def make_wx_embed(wx: dict[str, Any], requested: str) -> discord.Embed:
+    station = wx.get("station") or normalize_icao(requested)
+    embed = discord.Embed(
+        title=f"🌦️ Aviation WX — {station}",
+        description="METAR/TAF pulled from NOAA AviationWeather.",
+        color=0x3498DB,
+    )
+    if requested and station != requested.upper():
+        embed.add_field(name="Requested", value=f"`{requested.upper()}` → using nearest/configured station `{station}`", inline=False)
+
+    brief = wx_brief_from_metar(wx.get("metar_item"))
+    if brief:
+        embed.add_field(name="Quick Read", value=brief[:1024], inline=False)
+
+    metar_raw = wx.get("metar_raw") or "No current METAR returned for this station."
+    taf_raw = wx.get("taf_raw") or "No TAF returned for this station. Some smaller airports only have METAR/AWOS."
+    embed.add_field(name="METAR", value=f"```{short(metar_raw, 1000)}```", inline=False)
+    embed.add_field(name="TAF", value=f"```{short(taf_raw, 1000)}```", inline=False)
+    embed.set_footer(text="Use for simulation/briefing. Always review official weather before real-world flight.")
+    return embed
+
+
+async def wx_station_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    needle = normalize_filter(current)
+    labels: list[tuple[str, str]] = []
+    for code, info in BASES_CONFIG.items():
+        wx_code = normalize_icao(code)
+        label = f"{code} / WX {wx_code} - {info.get('name', '')}".strip(" -")
+        labels.append((label, code))
+    for alias, wx_code in WX_STATION_ALIASES.items():
+        label = f"{alias} → {wx_code}"
+        labels.append((label, alias))
+
+    seen = set()
+    choices = []
+    for label, value in labels:
+        key = (label, value)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not needle or needle in normalize_filter(label) or needle in normalize_filter(value):
+            choices.append(app_commands.Choice(name=label[:100], value=value[:100]))
+    return choices[:25]
 
 # -----------------------------
 # Discord bot
@@ -1229,6 +1422,29 @@ async def reload_cmd(interaction: discord.Interaction) -> None:
         await interaction.followup.send(f"Reload failed: `{exc}`", ephemeral=True)
 
 
+
+@app_commands.command(name="wx", description="Get current aviation weather for an ICAO/station code")
+@app_commands.describe(icao="Airport/station code, example KAUS, KCXO, KGLS, KBMQ, or 11R")
+@app_commands.autocomplete(icao=wx_station_autocomplete)
+async def wx_cmd(interaction: discord.Interaction, icao: str) -> None:
+    await interaction.response.defer(thinking=True)
+    requested = (icao or "").strip().upper()
+    try:
+        wx = await asyncio.to_thread(fetch_wx, requested)
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else "HTTP"
+        await interaction.followup.send(
+            f"I couldn't pull aviation weather for `{requested}`. AviationWeather returned `{status}`. Try a nearby ICAO like `KAUS`, `KCXO`, `KGLS`, or `KBMQ`.",
+            ephemeral=True,
+        )
+        return
+    except Exception as exc:
+        log.exception("WX lookup failed for %s", requested)
+        await interaction.followup.send(f"WX lookup failed for `{requested}`: `{type(exc).__name__}: {exc}`", ephemeral=True)
+        return
+    await interaction.followup.send(embed=make_wx_embed(wx, requested))
+
+
 bot.tree.add_command(dispatch_cmd)
 bot.tree.add_command(mission_cmd)
 bot.tree.add_command(missions_cmd)
@@ -1236,6 +1452,7 @@ bot.tree.add_command(mission_id_cmd)
 bot.tree.add_command(sheetcheck_cmd)
 bot.tree.add_command(bases_cmd)
 bot.tree.add_command(reload_cmd)
+bot.tree.add_command(wx_cmd)
 
 
 if __name__ == "__main__":

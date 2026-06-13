@@ -30,6 +30,7 @@ There is no mission-type selection anymore, so users cannot choose a mission typ
 - Adds copy-ready VATSIM flight plan details
 - Adds quick buttons for VATSIM Prefile and SimBrief Dispatch
 - VATSIM button now passes prefill fields in the URL instead of opening a blank page
+- Adds `/wx` aviation weather checks using NOAA AviationWeather METAR/TAF data
 
 ## Setup
 
@@ -44,6 +45,7 @@ CALLSIGN_PREFIX=MEJ
 VATSIM_FLIGHT_RULES=V
 VATSIM_VOICE_RULES=V
 DEFAULT_CRUISE_ALTITUDE=3000
+WX_CACHE_SECONDS=60
 ```
 
 4. Set Railway Start Command:
@@ -105,6 +107,19 @@ Optional aircraft:
 ```text
 /reloadmissions
 ```
+
+### Aviation weather check
+
+```text
+/wx icao:KAUS
+/wx icao:KCXO
+/wx icao:KGLS
+/wx icao:KBMQ
+/wx icao:11R
+```
+
+The `/wx` command pulls the current METAR and TAF from NOAA AviationWeather. Some smaller bases may not have their own TAF/METAR station, so the bot can use configured nearby stations from `config/wx_aliases.json`.
+
 
 ## Callsigns
 
