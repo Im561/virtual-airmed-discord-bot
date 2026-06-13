@@ -1,33 +1,28 @@
 # Virtual Air Med Bot Commands
 
-## Main dispatch command
+## Simplest dispatch flow
 
-Pick the base/airport first, then pick a mission type.
+Use this when you want to avoid typing mission types entirely:
+
+```text
+/dispatch base:KAUS
+/dispatch base:KCXO
+/dispatch base:KGLS
+```
+
+The bot will show a dropdown containing only missions that actually exist for that selected base. Pick a mission from the dropdown or choose random.
+
+## Base-first mission command
 
 ```text
 /mission base:KAUS type:random
-/mission base:KCXO type:MVA / Crash
-/mission base:KGLS type:Drowning / Water Rescue
-/mission base:11R type:Agricultural / Ranch
+/mission base:KAUS type:MVC – Rollover
+/mission base:KCXO type:STEMI — Cardiac Arrest
 ```
 
-The `type` field supports both exact sheet mission names and broad categories.
+Pick the base/airport first. Then the `type` autocomplete will only show exact mission types from that base, plus `random`.
 
-## Broad type categories
-
-```text
-MVA / Crash
-Cardiac
-Stroke
-Drowning / Water Rescue
-Burns / Explosion
-Fall / Trauma
-Industrial / Crush
-Agricultural / Ranch
-Pediatric
-```
-
-These categories match sheet wording such as MVC, Motor Vehicle Collision, rollover, STEMI, ROSC, near-drowning, industrial crush, PTO entanglement, pediatric, etc.
+Broad words like `MVA`, `Cardiac`, or `Drowning` still work if typed manually, but the dropdown stays clean and only shows actual mission names from the selected airport.
 
 ## Show missions for a base
 

@@ -651,10 +651,12 @@ async def aircraft_autocomplete(interaction: discord.Interaction, current: str) 
 
 
 async def type_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    """Show mission types from the selected base/airport first.
+    """Only show exact mission types that exist for the selected base.
 
-    Discord sends the current slash-command fields in interaction.namespace, so if the user
-    has already picked base:KCXO, this autocomplete only suggests KCXO missions.
+    This keeps the Discord UI simple: pick base first, then the type dropdown
+    only shows real missions from that base. Broad category matching still works
+    if someone manually types MVA/Cardiac/etc., but categories are not shown
+    in the dropdown anymore.
     """
     selected_base = getattr(interaction.namespace, "base", None)
     try:
@@ -662,17 +664,15 @@ async def type_autocomplete(interaction: discord.Interaction, current: str) -> l
     except Exception:
         known = []
 
-    # Keep random first, then broad categories that are actually available for the selected base,
-    # then the exact Incident Type values from the sheet.
     seen: list[str] = []
-    category_choices = categories_available_for_types(known)
-    for item in ["random"] + category_choices + known:
+    for item in ["random"] + known:
         if item and item not in seen:
             seen.append(item)
 
     needle = normalize_filter(current)
     choices = []
     for item in seen:
+        # If user types MVA, still show MVC rows because mission_type_matches knows aliases.
         if not needle or needle in normalize_filter(item) or mission_type_matches(item, current):
             choices.append(item)
     return [app_commands.Choice(name=item[:100], value=item[:100]) for item in choices[:25]]
@@ -762,6 +762,91 @@ async def send_mission(interaction: discord.Interaction, mission: Mission, reque
         await interaction.followup.send(msg)
 
 
+class MissionPickerSelect(discord.ui.Select):
+    def __init__(self, missions: list[Mission], aircraft: Optional[str] = None):
+        self.missions = missions
+        self.aircraft = aircraft
+        options: list[discord.SelectOption] = [
+            discord.SelectOption(
+                label="Random mission from this base",
+                value="__random__",
+                description="Let the bot pick one active mission from this airport/base.",
+                emoji="🎲",
+            )
+        ]
+        for mission in missions[:24]:
+            label = f"{mission.mission_id} — {mission.incident_type}"
+            description = mission.location or mission.destination or "Mission scene"
+            options.append(
+                discord.SelectOption(
+                    label=short(label, 100),
+                    value=mission.mission_id,
+                    description=short(description, 100),
+                )
+            )
+        super().__init__(
+            placeholder="Pick an available mission for this base...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        selected = self.values[0]
+        if selected == "__random__":
+            mission = random.choice(self.missions)
+        else:
+            mission = next((m for m in self.missions if m.mission_id == selected), None)
+            if mission is None:
+                await interaction.response.send_message("That mission is no longer available. Run `/dispatch` again.", ephemeral=True)
+                return
+        await interaction.response.defer(thinking=True)
+        await send_mission(interaction, mission, requested_aircraft=self.aircraft)
+
+
+class MissionPickerView(discord.ui.View):
+    def __init__(self, missions: list[Mission], aircraft: Optional[str] = None):
+        super().__init__(timeout=180)
+        self.add_item(MissionPickerSelect(missions, aircraft=aircraft))
+
+
+@app_commands.command(name="dispatch", description="Pick a base, then choose from actual available missions in a dropdown")
+@app_commands.describe(
+    base="Base/airport: KBMQ, KCXO, KAUS, KGLS, or 11R",
+    aircraft="Optional aircraft to display on the selected mission card",
+)
+@app_commands.autocomplete(base=base_autocomplete, aircraft=aircraft_autocomplete)
+async def dispatch_cmd(
+    interaction: discord.Interaction,
+    base: str,
+    aircraft: Optional[str] = None,
+) -> None:
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    try:
+        missions = await store.missions_for_base(base)
+    except Exception as exc:
+        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
+        return
+
+    if not missions:
+        await interaction.followup.send(
+            f"No active missions are loaded for `{base}`. Run `/sheetcheck` to verify the sheets.",
+            ephemeral=True,
+        )
+        return
+
+    missions = sorted(missions, key=lambda m: normalize_filter(m.mission_id))
+    note = f"**{len(missions)} active missions for `{base}`**\nPick one from the dropdown below, or choose random."
+    if len(missions) > 24:
+        note += "\n\nShowing the first 24 missions plus random. Start typing in `/mission base:` if you need to search a specific type."
+
+    await interaction.followup.send(
+        note,
+        view=MissionPickerView(missions, aircraft=aircraft),
+        ephemeral=True,
+    )
+
+
 @app_commands.command(name="mission", description="Pick a base first, then choose one of that base's available mission types")
 @app_commands.rename(mission_type="type")
 @app_commands.describe(
@@ -791,15 +876,15 @@ async def mission_cmd(
         return
 
     if not matches:
-        available = await store.available_types(base)
-        categories = categories_available_for_types(available)
-        category_preview = ", ".join(categories) if categories else "random"
-        exact_preview = "\n".join(f"• {short(t, 80)}" for t in available[:20]) or "No available missions found for that base."
-        msg = (
-            f"No mission matched those filters for `{base}`. Try `/mission base:{base} type:random`.\n\n"
-            f"Broad categories available here: `{category_preview}`\n\n"
-            f"Exact mission types from that base:\n{exact_preview}"
-        )
+        base_missions = await store.missions_for_base(base)
+        if base_missions:
+            msg = (
+                f"That mission type is not available for `{base}`. "
+                f"Use `/dispatch base:{base}` to pick from actual missions at that base, "
+                f"or use `/mission base:{base} type:random`."
+            )
+        else:
+            msg = f"No active missions are loaded for `{base}`. Run `/sheetcheck` to verify the sheets."
         await interaction.followup.send(msg, ephemeral=True)
         return
 
@@ -889,6 +974,7 @@ async def reload_cmd(interaction: discord.Interaction) -> None:
         await interaction.followup.send(f"Reload failed: `{exc}`", ephemeral=True)
 
 
+bot.tree.add_command(dispatch_cmd)
 bot.tree.add_command(mission_cmd)
 bot.tree.add_command(missions_cmd)
 bot.tree.add_command(mission_id_cmd)

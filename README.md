@@ -1,6 +1,6 @@
 # Virtual Air Med Discord Mission Bot
 
-This bot creates Discord air-med mission cards from your Google Sheets. The current command flow is base/airport first, then the mission type dropdown filters to missions available at that base.
+This bot creates Discord air-med mission cards from your Google Sheets. The simplest flow is `/dispatch base:KAUS`, which shows a dropdown containing only missions that actually exist for that selected base.
 
 It is already configured for these five sheets:
 
@@ -252,15 +252,22 @@ Discord embeds have limits. The bot automatically puts the main briefing in the 
 
 ## Airport-first mission flow
 
-Use the base first, then select an available type:
+The cleanest command is:
+
+```text
+/dispatch base:KAUS
+```
+
+That opens a dropdown showing only active missions from KAUS. It will not show mission types from other bases.
+
+The normal `/mission` command also works base-first:
 
 ```text
 /mission base:KAUS type:random
-/mission base:KCXO type:MVA / Crash
-/mission base:KGLS type:Drowning / Water Rescue
+/mission base:KAUS type:MVC – Rollover
 ```
 
-The bot now supports broad mission categories, so `MVA / Crash` can match rows written as `MVC`, `Motor Vehicle Collision`, `Rollover`, `Head-On Collision`, etc.
+The `type` autocomplete now stays simple: it shows `random` plus exact mission types from the selected base. Broad words like `MVA`, `Cardiac`, or `Drowning` still work if manually typed, but the dropdown itself only shows real mission rows from the selected base.
 
 After editing Google Sheets, run:
 
