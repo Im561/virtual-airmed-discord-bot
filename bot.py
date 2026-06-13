@@ -66,6 +66,12 @@ ACARS_REMINDER = os.getenv("ACARS_REMINDER", "Don't forget to start your ACARS!"
 FLIGHT_PLAN_RMK = os.getenv("FLIGHT_PLAN_RMK", "Medical Evacuation, vSO - Virtual Air Med").strip()
 DEFAULT_AIRCRAFT = os.getenv("DEFAULT_AIRCRAFT", "AirMed 1 AW139").strip()
 CALLSIGN_PREFIX = os.getenv("CALLSIGN_PREFIX", "MEJ").strip().upper()
+VATSIM_FLIGHT_RULES = os.getenv("VATSIM_FLIGHT_RULES", "V").strip().upper()
+VATSIM_VOICE_RULES = os.getenv("VATSIM_VOICE_RULES", "V").strip().upper()
+DEFAULT_CRUISE_ALTITUDE = os.getenv("DEFAULT_CRUISE_ALTITUDE", "3000").strip()
+DEFAULT_CRUISE_TAS = os.getenv("DEFAULT_CRUISE_TAS", "130").strip()
+DEFAULT_EET = os.getenv("DEFAULT_EET", "0100").strip()
+DEFAULT_FUEL_TIME = os.getenv("DEFAULT_FUEL_TIME", "0200").strip()
 MAP_ENABLED = os.getenv("MAP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "y"}
 
 PUBLIC_CSV_URL = "https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={tab}"
@@ -753,8 +759,9 @@ def make_embed(mission: Mission, requested_aircraft: Optional[str] = None) -> di
         value=(
             f"**Callsign:** `{fp['callsign']}`\n"
             f"**Airline/Flight:** `{fp['airline']}{fp['fltnum']}`\n"
-            f"**Aircraft:** `{fp['aircraft_type']}`\n"
+            f"**Aircraft:** `{fp['aircraft_type']}` | **Rules:** `{fp['flight_rules']}`\n"
             f"**DEP/DEST:** `{fp['origin']}` → `{fp['destination']}`\n"
+            f"**Altitude/TAS:** `{fp['cruise_altitude']}` / `{fp['cruise_tas']}`\n"
             f"**Route:** `{short(fp['route'], 240)}`\n"
             f"**RMK:** `{short(fp['remarks'], 240)}`"
         ),
@@ -817,30 +824,47 @@ def aircraft_identity(aircraft: Optional[str]) -> dict[str, str]:
     }
 
 
-def build_flightplan_summary(mission: Mission, requested_aircraft: Optional[str] = None) -> dict[str, str]:
-    """Build copy-ready flight plan details and quick-link values.
+def estimated_cruise_tas(aircraft_type: str) -> str:
+    """Return a practical helicopter TAS for flight-plan defaults."""
+    a = normalize_filter(aircraft_type)
+    if "h160" in a:
+        return os.getenv("H160_CRUISE_TAS", "155").strip()
+    if "h145" in a:
+        return os.getenv("H145_CRUISE_TAS", "130").strip()
+    if "h135" in a:
+        return os.getenv("H135_CRUISE_TAS", "120").strip()
+    if "aw139" in a:
+        return os.getenv("AW139_CRUISE_TAS", "150").strip()
+    return DEFAULT_CRUISE_TAS
 
-    For HEMS training flights, the safest generic flight plan is a local/round-trip
-    mission: depart the base, route via the scene and receiving hospital, then return
-    to the base. The actual VATSIM/SimBrief pages still require pilot review.
+
+def build_flightplan_summary(mission: Mission, requested_aircraft: Optional[str] = None) -> dict[str, str]:
+    """Build copy-ready VATSIM/SimBrief flight plan details.
+
+    This bot uses MEJxxx callsigns and a VFR HEMS-style round trip:
+    base -> scene -> receiving hospital/helipad marker -> return base.
     """
     aircraft = aircraft_identity(requested_aircraft or mission.aircraft)
     origin = safe_code(mission.source_base or mission.base_name, "ZZZZ")
     destination = safe_code(mission.return_airport or mission.source_base or mission.base_name, origin)
+
     hospital_leg = ""
     if mission.helipad:
         hospital_leg = safe_code(mission.helipad, "")
     if not hospital_leg and mission.destination:
-        # Use a text marker if there is no valid helipad/airport code.
         hospital_leg = "HOSPITAL"
+
     scene = "SCENE"
     if mission.incident_lat is not None and mission.incident_lon is not None:
+        # VATSIM route fields can handle short text; the exact coordinates remain in RMK.
         scene = f"SCENE({mission.incident_lat:.4f},{mission.incident_lon:.4f})"
+
     route_parts = ["DCT", scene]
     if hospital_leg:
         route_parts += ["DCT", hospital_leg]
     route_parts += ["DCT", destination]
     route = " ".join(route_parts)
+
     remarks_parts = [FLIGHT_PLAN_RMK]
     if mission.location:
         remarks_parts.append(f"SCENE {short(mission.location, 80)}")
@@ -848,6 +872,8 @@ def build_flightplan_summary(mission: Mission, requested_aircraft: Optional[str]
         remarks_parts.append(f"COORDS {mission.coordinates_text}")
     if mission.destination:
         remarks_parts.append(f"HOSP {short(mission.destination, 80)}")
+
+    aircraft_type = aircraft["aircraft_type"] or "H145"
     return {
         "origin": origin,
         "destination": destination,
@@ -856,13 +882,20 @@ def build_flightplan_summary(mission: Mission, requested_aircraft: Optional[str]
         "callsign": aircraft["callsign"],
         "airline": aircraft.get("airline", CALLSIGN_PREFIX[:3]),
         "fltnum": aircraft.get("fltnum", "001"),
-        "aircraft_type": aircraft["aircraft_type"],
+        "aircraft_type": aircraft_type,
         "registration": aircraft["registration"],
+        "flight_rules": VATSIM_FLIGHT_RULES or "V",
+        "voice_rules": VATSIM_VOICE_RULES or "V",
+        "cruise_altitude": DEFAULT_CRUISE_ALTITUDE,
+        "cruise_tas": estimated_cruise_tas(aircraft_type),
+        "eet": DEFAULT_EET,
+        "fuel_time": DEFAULT_FUEL_TIME,
     }
 
 
 def simbrief_dispatch_url(mission: Mission, requested_aircraft: Optional[str] = None) -> str:
     fp = build_flightplan_summary(mission, requested_aircraft)
+    # SimBrief accepts many fields via the custom dispatch URL. Unknown fields are ignored by SimBrief.
     params = {
         "orig": fp["origin"],
         "dest": fp["destination"],
@@ -871,8 +904,8 @@ def simbrief_dispatch_url(mission: Mission, requested_aircraft: Optional[str] = 
         "fltnum": fp["fltnum"],
         "callsign": fp["callsign"],
         "route": fp["route"],
-        "fl": "030",
-        "cruise": "3000",
+        "fl": fp["cruise_altitude"],
+        "cruise": fp["cruise_altitude"],
         "units": "LBS",
     }
     if fp["registration"]:
@@ -880,14 +913,48 @@ def simbrief_dispatch_url(mission: Mission, requested_aircraft: Optional[str] = 
     return "https://dispatch.simbrief.com/options/custom?" + urlencode(params)
 
 
-def vatsim_prefile_url() -> str:
-    return "https://my.vatsim.net/pilots/flightplan"
+def vatsim_prefile_url(mission: Mission, requested_aircraft: Optional[str] = None) -> str:
+    """Return a VATSIM prefile URL with query parameters.
+
+    VATSIM still requires the pilot to review and submit, but the button now passes
+    the normal prefile fields in the URL instead of only opening a blank form.
+    """
+    fp = build_flightplan_summary(mission, requested_aircraft)
+    params = {
+        "callsign": fp["callsign"],
+        "flight_rules": fp["flight_rules"],
+        "aircraft": fp["aircraft_type"],
+        "aircraft_faa": fp["aircraft_type"],
+        "aircraft_short": fp["aircraft_type"],
+        "departure": fp["origin"],
+        "arrival": fp["destination"],
+        "alternate": "",
+        "cruise_tas": fp["cruise_tas"],
+        "altitude": fp["cruise_altitude"],
+        "deptime": "",
+        "enroute_time": fp["eet"],
+        "fuel_time": fp["fuel_time"],
+        "route": fp["route"],
+        "remarks": fp["remarks"],
+        "voice_rules": fp["voice_rules"],
+    }
+    # A few common aliases are included because VATSIM/MyVATSIM front-end field names
+    # have changed over time. The page ignores unknown query keys.
+    params.update({
+        "dep": fp["origin"],
+        "arr": fp["destination"],
+        "origin": fp["origin"],
+        "destination": fp["destination"],
+        "cruise_alt": fp["cruise_altitude"],
+        "tas": fp["cruise_tas"],
+    })
+    return "https://my.vatsim.net/pilots/flightplan?" + urlencode(params)
 
 
 class MissionLinksView(discord.ui.View):
     def __init__(self, mission: Mission, requested_aircraft: Optional[str] = None):
         super().__init__(timeout=None)
-        self.add_item(discord.ui.Button(label="Open VATSIM Prefile", url=vatsim_prefile_url(), emoji="📝"))
+        self.add_item(discord.ui.Button(label="Open VATSIM Prefile (Auto-fill)", url=vatsim_prefile_url(mission, requested_aircraft), emoji="📝"))
         self.add_item(discord.ui.Button(label="Open SimBrief Dispatch", url=simbrief_dispatch_url(mission, requested_aircraft), emoji="🧭"))
 
 

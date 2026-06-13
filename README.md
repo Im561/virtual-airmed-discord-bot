@@ -2,7 +2,7 @@
 
 This bot reads HEMS/air-med missions from your Google Sheets and posts realistic Discord mission cards for Virtual Air Med.
 
-The simplified flow is now random-only by base, with an optional duration filter:
+The current flow is random-only by base, with an optional duration filter:
 
 ```text
 /mission base:KAUS duration:random
@@ -29,6 +29,7 @@ There is no mission-type selection anymore, so users cannot choose a mission typ
 - Uses Virtual Air Med callsigns in `MEJxxx` format
 - Adds copy-ready VATSIM flight plan details
 - Adds quick buttons for VATSIM Prefile and SimBrief Dispatch
+- VATSIM button now passes prefill fields in the URL instead of opening a blank page
 
 ## Setup
 
@@ -40,6 +41,9 @@ There is no mission-type selection anymore, so users cannot choose a mission typ
 DISCORD_TOKEN=your_new_discord_bot_token
 DISCORD_GUILD_ID=your_server_id
 CALLSIGN_PREFIX=MEJ
+VATSIM_FLIGHT_RULES=V
+VATSIM_VOICE_RULES=V
+DEFAULT_CRUISE_ALTITUDE=3000
 ```
 
 4. Set Railway Start Command:
@@ -104,7 +108,7 @@ Optional aircraft:
 
 ## Callsigns
 
-The bot now uses `MEJxxx` callsigns.
+The bot uses `MEJxxx` callsigns.
 
 Example aircraft option:
 
@@ -131,16 +135,18 @@ Every generated mission includes a **Quick Flight Plan** section with:
 - Callsign
 - Airline/flight number
 - Aircraft type
+- Flight rules
 - Departure / destination
+- Altitude / TAS
 - Route
 - Remarks
 
 It also includes buttons:
 
-- **Open VATSIM Prefile**
+- **Open VATSIM Prefile (Auto-fill)**
 - **Open SimBrief Dispatch**
 
-VATSIM's prefile page still requires the pilot to copy/review/submit the values manually. The bot cannot force-fill the VATSIM page reliably. SimBrief receives the supported URL fields, including origin, destination, aircraft type, MEJ airline/flight number, registration when available, and route text.
+The VATSIM button now appends flight plan query parameters such as callsign, flight rules, aircraft, departure, arrival, altitude, TAS, route, remarks, and voice rules. The pilot still has to review and submit the flight plan on VATSIM.
 
 ## Google Sheets
 

@@ -81,9 +81,9 @@ Forces the bot to refresh mission rows from Google Sheets immediately.
 
 Every mission card includes:
 
-- **Open VATSIM Prefile**
+- **Open VATSIM Prefile (Auto-fill)**
 - **Open SimBrief Dispatch**
 
-The mission card also shows copy-ready values for callsign, aircraft, DEP/DEST, route, and remarks.
+The mission card also shows copy-ready values for callsign, aircraft, flight rules, DEP/DEST, altitude/TAS, route, and remarks.
 
-VATSIM does not reliably accept prefilled flight plan fields through the URL, so the VATSIM button opens the prefile page and the pilot copies the values from Discord. SimBrief accepts more URL fields, so the bot sends origin, destination, aircraft type, airline/flight number, registration when available, and route text.
+The VATSIM button sends query parameters with the URL. The pilot still reviews and submits the form.
