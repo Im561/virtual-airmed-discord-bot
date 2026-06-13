@@ -1,49 +1,60 @@
-# Discord Commands
+# Virtual Air Med Bot Commands
 
-## /mission
+## Main dispatch command
 
-Pick the base/airport first, then the `type` field will autocomplete mission types from that base.
-
-Examples:
+Pick the base/airport first, then pick a mission type.
 
 ```text
-/mission base:KCXO type:random
-/mission base:KCXO type:Motor Vehicle Collision — High-Speed Rollover aircraft:AirMed 12 | H145 | N218TX | KCXO Conroe duration:Medium
-/mission base:KGLS type:Drowning / Near-Drowning
-/mission base:KAUS type:Stroke
+/mission base:KAUS type:random
+/mission base:KCXO type:MVA / Crash
+/mission base:KGLS type:Drowning / Water Rescue
+/mission base:11R type:Agricultural / Ranch
 ```
 
-Parameters:
+The `type` field supports both exact sheet mission names and broad categories.
 
-- `base` — Required. Examples: `KBMQ`, `KCXO`, `KAUS`, `KGLS`, `11R`.
-- `type` — Optional. Use `random` or choose one of the mission types shown after selecting a base.
-- `aircraft` — Optional. Overrides the aircraft shown on the card.
-- `duration` — Optional. Short, Medium, or Long.
-
-## /missions
-
-Shows available mission IDs/types for one base.
+## Broad type categories
 
 ```text
-/missions base:KCXO
+MVA / Crash
+Cardiac
+Stroke
+Drowning / Water Rescue
+Burns / Explosion
+Fall / Trauma
+Industrial / Crush
+Agricultural / Ranch
+Pediatric
 ```
 
-## /missionid
+These categories match sheet wording such as MVC, Motor Vehicle Collision, rollover, STEMI, ROSC, near-drowning, industrial crush, PTO entanglement, pediatric, etc.
 
-Displays one exact mission.
+## Show missions for a base
 
 ```text
-/missionid mission_id:KBMQ-1
+/missions base:KAUS
 ```
 
-## /sheetcheck
+Shows the missions currently loaded for that base.
 
-Shows how many missions loaded and example mission IDs.
+## Specific mission
 
-## /bases
+```text
+/missionid mission_id:KAUS-1
+```
 
-Shows configured bases.
+## Sheet check
 
-## /reloadmissions
+```text
+/sheetcheck
+```
 
-Forces the bot to reload the sheets immediately.
+Checks how many missions loaded from each Google Sheet.
+
+## Reload after editing Google Sheets
+
+```text
+/reloadmissions
+```
+
+Use this after adding/editing rows in the Google Sheets if you do not want to wait for the cache to refresh.

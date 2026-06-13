@@ -160,6 +160,76 @@ def value_matches_filter(value: str, needle: Optional[str]) -> bool:
     return n in v or v in n
 
 
+# Friendly mission category matching. This lets users type/select broad terms like
+# "MVA" even when the sheet row says "MVC", "Motor Vehicle Collision", or "Rollover".
+MISSION_TYPE_CATEGORIES: dict[str, list[str]] = {
+    "MVA / Crash": [
+        "mva", "mvc", "motor vehicle", "vehicle collision", "collision", "rollover", "crash",
+        "head on", "head-on", "t bone", "t-bone", "motorcycle", "atv", "bus crash", "18 wheeler", "semi"
+    ],
+    "Cardiac": [
+        "cardiac", "stemi", "heart attack", "chest pain", "arrest", "rosc", "vf", "v fib",
+        "cardiogenic", "heart failure", "decompensated hf"
+    ],
+    "Stroke": ["stroke", "cva", "lvo", "ischemic", "hemorrhagic", "thrombectomy", "aphasia"],
+    "Drowning / Water Rescue": [
+        "drowning", "near drowning", "submersion", "water rescue", "lake", "river", "boat", "boating", "jet ski", "offshore"
+    ],
+    "Burns / Explosion": [
+        "burn", "burns", "inhalation", "smoke", "explosion", "refinery", "electrical", "electrocution", "blast"
+    ],
+    "Fall / Trauma": [
+        "fall", "trauma", "gsw", "gunshot", "fracture", "amputation", "hemorrhage", "tbi", "head injury", "flail chest"
+    ],
+    "Industrial / Crush": [
+        "industrial", "crush", "trench", "quarry", "construction", "machinery", "plant", "refinery", "entrapment"
+    ],
+    "Agricultural / Ranch": [
+        "agricultural", "farm", "ranch", "tractor", "pto", "organophosphate", "livestock", "horse"
+    ],
+    "Pediatric": [
+        "pediatric", "child", "infant", "toddler", "baby", "school", "youth", "7yo", "8f", "9m", "11m", "5f"
+    ],
+}
+
+
+def mission_type_terms(needle: Optional[str]) -> list[str]:
+    """Return normalized terms for an exact mission type or a friendly category."""
+    n = normalize_filter(needle)
+    if not n:
+        return []
+    terms = {n}
+    for label, aliases in MISSION_TYPE_CATEGORIES.items():
+        label_n = normalize_filter(label)
+        alias_ns = [normalize_filter(a) for a in aliases]
+        if n == label_n or n in label_n or label_n in n or n in alias_ns:
+            terms.update(alias_ns)
+            terms.add(label_n)
+    return [t for t in terms if t]
+
+
+def mission_type_matches(value: str, needle: Optional[str]) -> bool:
+    """Match incident types with exact text, partial text, and friendly categories."""
+    n = normalize_filter(needle)
+    if not n or n in {"any", "all", "random", "none"}:
+        return True
+    v = normalize_filter(value)
+    if not v:
+        return False
+    if n in v or v in n:
+        return True
+    return any(term in v or v in term for term in mission_type_terms(needle))
+
+
+def categories_available_for_types(types: list[str]) -> list[str]:
+    """Return friendly category labels that actually have missions in the current base."""
+    labels: list[str] = []
+    for label in MISSION_TYPE_CATEGORIES:
+        if any(mission_type_matches(t, label) for t in types):
+            labels.append(label)
+    return labels
+
+
 DMS_RE = re.compile(
     r"(?P<deg>-?\d+(?:\.\d+)?)\s*[°º]?\s*"
     r"(?:(?P<min>\d+(?:\.\d+)?)\s*['’′])?\s*"
@@ -454,7 +524,7 @@ class MissionStore:
         await self.refresh_if_needed()
         results: list[Mission] = []
         for mission in self._missions:
-            if not value_matches_filter(mission.incident_type, mission_type):
+            if not mission_type_matches(mission.incident_type, mission_type):
                 continue
             if not self._base_matches(mission, base):
                 continue
@@ -592,14 +662,19 @@ async def type_autocomplete(interaction: discord.Interaction, current: str) -> l
     except Exception:
         known = []
 
-    # Always keep random at the top so dispatch can grab any mission from that selected base.
+    # Keep random first, then broad categories that are actually available for the selected base,
+    # then the exact Incident Type values from the sheet.
     seen: list[str] = []
-    for item in ["random"] + known:
+    category_choices = categories_available_for_types(known)
+    for item in ["random"] + category_choices + known:
         if item and item not in seen:
             seen.append(item)
 
     needle = normalize_filter(current)
-    choices = [item for item in seen if not needle or needle in normalize_filter(item)]
+    choices = []
+    for item in seen:
+        if not needle or needle in normalize_filter(item) or mission_type_matches(item, current):
+            choices.append(item)
     return [app_commands.Choice(name=item[:100], value=item[:100]) for item in choices[:25]]
 
 
@@ -717,10 +792,13 @@ async def mission_cmd(
 
     if not matches:
         available = await store.available_types(base)
-        preview = "\n".join(f"• {short(t, 80)}" for t in available[:12]) or "No available missions found for that base."
+        categories = categories_available_for_types(available)
+        category_preview = ", ".join(categories) if categories else "random"
+        exact_preview = "\n".join(f"• {short(t, 80)}" for t in available[:20]) or "No available missions found for that base."
         msg = (
-            f"No mission matched those filters for `{base}`. Try `/mission base:{base} type:random`, "
-            f"or pick one of these available mission types:\n{preview}"
+            f"No mission matched those filters for `{base}`. Try `/mission base:{base} type:random`.\n\n"
+            f"Broad categories available here: `{category_preview}`\n\n"
+            f"Exact mission types from that base:\n{exact_preview}"
         )
         await interaction.followup.send(msg, ephemeral=True)
         return
