@@ -1,12 +1,15 @@
 """
 Virtual Air Med Discord Mission Bot
-Reads HEMS/air-med missions from public Google Sheets and posts Discord mission cards.
+Reads HEMS/air-med missions from Crew Hub (when CREWHUB_API_KEY is set) or from public Google Sheets,
+and posts Discord mission cards.
 
 Commands:
   /mission base:<airport> duration:<optional> aircraft:<optional>
   /dispatch base:<airport> duration:<optional> aircraft:<optional>
   /missions base:<airport>
   /missionid mission_id:<id>
+  /ferries                       (Crew Hub Ferry Board)
+  /stats year:<optional>         (Crew Hub mission totals)
   /sheetcheck
   /bases
   /reloadmissions
@@ -40,6 +43,8 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 import requests
+
+import crewhub
 
 try:
     from staticmap import CircleMarker, Line, StaticMap
@@ -444,7 +449,13 @@ class MissionStore:
             self._last_fetch = time.time()
             log.info("Loaded %s missions", len(missions))
 
+    @property
+    def source(self) -> str:
+        return "Crew Hub" if crewhub.uses_crewhub() else "Google Sheets"
+
     def _fetch_all(self) -> list[Mission]:
+        if crewhub.uses_crewhub():
+            return self._fetch_crewhub()
         missions: list[Mission] = []
         errors: list[str] = []
         for sheet in SHEETS_CONFIG:
@@ -456,6 +467,40 @@ class MissionStore:
                 log.exception("Failed to fetch sheet %s", name)
         self._last_error = " | ".join(errors) if errors else None
         return missions
+
+    def _fetch_crewhub(self) -> list[Mission]:
+        """Open missions on the Crew Hub mission board (AirMedOps)."""
+        try:
+            board = crewhub.hub.board()
+        except crewhub.CrewHubError as exc:
+            self._last_error = f"Crew Hub: {exc}"
+            log.warning("Crew Hub mission load failed: %s", exc)
+            return self._missions  # Keep what was loaded last time.
+        missions: list[Mission] = []
+        for item in board.get("available") or []:
+            try:
+                f = crewhub.mission_fields(item, DEFAULT_AIRCRAFT)
+            except Exception:
+                log.exception("Skipping Crew Hub mission %s", item.get("id"))
+                continue
+            distance = None
+            if all(v is not None for v in [f["base_lat"], f["base_lon"], f["incident_lat"], f["incident_lon"]]):
+                distance = haversine_nm(f["base_lat"], f["base_lon"], f["incident_lat"], f["incident_lon"])
+            f["distance_nm"] = distance
+            f["duration"] = f["duration"] or duration_bucket(distance)
+            missions.append(Mission(**f))
+        self._last_error = None
+        return missions
+
+    def bases(self) -> list[tuple[str, str]]:
+        """(code, name) of the bases missions leave from: Crew Hub's, or the configured ones."""
+        if crewhub.uses_crewhub():
+            seen: dict[str, str] = {}
+            for m in self._missions:
+                if m.source_base and m.source_base not in seen:
+                    seen[m.source_base] = m.base_name
+            return sorted(seen.items())
+        return [(code, info.get("name", "")) for code, info in BASES_CONFIG.items()]
 
     def _fetch_sheet(self, sheet: dict[str, Any]) -> list[Mission]:
         sheet_id = sheet["sheet_id"]
@@ -842,8 +887,13 @@ async def setup_hook() -> None:
 async def base_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     choices = []
     needle = normalize_filter(current)
-    for code, info in BASES_CONFIG.items():
-        label = f"{code} - {info.get('name', '')}".strip(" -")
+    if crewhub.uses_crewhub():
+        try:
+            await store.refresh_if_needed()
+        except Exception:
+            log.exception("Mission load for base autocomplete failed")
+    for code, name in store.bases():
+        label = f"{code} - {name}".strip(" -")
         if not needle or needle in normalize_filter(label):
             choices.append(app_commands.Choice(name=label[:100], value=code))
     return choices[:25]
@@ -921,7 +971,10 @@ def make_embed(mission: Mission, requested_aircraft: Optional[str] = None) -> di
 
     distance_text = f"{mission.distance_nm:.1f} NM" if mission.distance_nm is not None else "Distance unavailable"
     embed.add_field(name="Priority Level", value=f"{priority_icon(priority)} {priority}", inline=True)
-    embed.add_field(name="Patients", value=short(mission.patients, 100) or "TBD", inline=True)
+    if mission.source_name == "Crew Hub":
+        embed.add_field(name="Mission Type", value=short(mission.raw.get("kind", ""), 100) or "Mission", inline=True)
+    else:
+        embed.add_field(name="Patients", value=short(mission.patients, 100) or "TBD", inline=True)
     embed.add_field(name="Scene Distance", value=distance_text, inline=True)
 
     objective_parts = [
@@ -966,8 +1019,26 @@ def make_embed(mission: Mission, requested_aircraft: Optional[str] = None) -> di
         value="🟦 Blue Pin = Base / Return Airport\n🟥 Red Pin = Incident Location\n🟩 Green Pin = Hospital, when coordinates are known",
         inline=False,
     )
+    if mission.source_name == "Crew Hub":
+        notes = []
+        if mission.raw.get("slots_left"):
+            notes.append(f"Crews still needed: **{mission.raw['slots_left']}**")
+        if mission.raw.get("closes_at"):
+            notes.append(f"Closes: <t:{iso_to_unix(mission.raw['closes_at'])}:R>" if iso_to_unix(mission.raw["closes_at"]) else "")
+        notes.append("Claim it on Crew Hub or in Flight Desk (Mission board) before you fly.")
+        embed.add_field(name="Crew Hub", value="\n".join(n for n in notes if n)[:1024], inline=False)
+        embed.set_footer(text=f"Mission from Crew Hub. Good luck, pilot. {ACARS_REMINDER}")
+        return embed
     embed.set_footer(text=f"Good luck, pilot. {ACARS_REMINDER}")
     return embed
+
+
+def iso_to_unix(value: str) -> Optional[int]:
+    from datetime import datetime
+    try:
+        return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp())
+    except (TypeError, ValueError):
+        return None
 
 
 
@@ -1167,6 +1238,8 @@ class MissionLinksView(discord.ui.View):
         super().__init__(timeout=None)
         self.add_item(discord.ui.Button(label="Open VATSIM Prefile (Auto-fill)", url=vatsim_prefile_url(mission, requested_aircraft), emoji="📝"))
         self.add_item(discord.ui.Button(label="Open SimBrief Dispatch", url=simbrief_dispatch_url(mission, requested_aircraft), emoji="🧭"))
+        if mission.raw.get("crewhub_url"):
+            self.add_item(discord.ui.Button(label="Claim on Crew Hub", url=mission.raw["crewhub_url"], emoji="🚑"))
 
 
 def split_long_mission_text(mission: Mission) -> list[str]:
@@ -1291,7 +1364,7 @@ async def dispatch_cmd(
     try:
         missions = await store.search(None, base, aircraft=None, duration=duration)
     except Exception as exc:
-        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
+        await interaction.followup.send(f"I couldn't load the missions yet: `{exc}`", ephemeral=True)
         return
 
     if not missions:
@@ -1324,7 +1397,7 @@ async def mission_cmd(
     try:
         matches = await store.search(None, base, aircraft=None, duration=duration)
     except Exception as exc:
-        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
+        await interaction.followup.send(f"I couldn't load the missions yet: `{exc}`", ephemeral=True)
         return
 
     if not matches:
@@ -1348,11 +1421,11 @@ async def missions_cmd(interaction: discord.Interaction, base: str) -> None:
     try:
         missions = await store.missions_for_base(base)
     except Exception as exc:
-        await interaction.followup.send(f"I couldn't load the mission sheets yet: `{exc}`", ephemeral=True)
+        await interaction.followup.send(f"I couldn't load the missions yet: `{exc}`", ephemeral=True)
         return
 
     if not missions:
-        await interaction.followup.send(f"No active missions found for `{base}`. Run `/sheetcheck` to see what loaded.", ephemeral=True)
+        await interaction.followup.send(f"No open missions found for `{base}`. Run `/sheetcheck` to see what loaded.", ephemeral=True)
         return
 
     lines = [f"**Available missions for `{base}`:**"]
@@ -1375,7 +1448,7 @@ async def mission_id_cmd(interaction: discord.Interaction, mission_id: str) -> N
     await send_mission(interaction, mission)
 
 
-@app_commands.command(name="sheetcheck", description="Check whether the bot can read the connected Google Sheets")
+@app_commands.command(name="sheetcheck", description="Check whether the bot can read its missions (Crew Hub or Google Sheets)")
 async def sheetcheck_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.defer(thinking=True, ephemeral=True)
     try:
@@ -1391,33 +1464,43 @@ async def sheetcheck_cmd(interaction: discord.Interaction) -> None:
         if len(examples) < 10:
             examples.append(f"`{m.mission_id}` — {short(m.incident_type, 60)}")
 
-    lines = [f"Loaded **{len(store.missions)}** missions."]
+    lines = [f"Source: **{store.source}**" + (f" ({crewhub.CREWHUB_URL})" if crewhub.uses_crewhub() else ""),
+             f"Loaded **{len(store.missions)}** missions."]
     if by_base:
-        lines.append("\n**By base/sheet:**")
+        lines.append("\n**By base:**")
         for base_code, count in sorted(by_base.items()):
             lines.append(f"• `{base_code}`: {count}")
     if examples:
         lines.append("\n**Example IDs:**")
         lines.extend(f"• {item}" for item in examples)
     if store.last_error:
-        lines.append(f"\n⚠️ Some sheets had errors: `{store.last_error}`")
+        lines.append(f"\n⚠️ Load errors: `{store.last_error}`")
     await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
-@app_commands.command(name="bases", description="Show the configured Air Med bases")
+@app_commands.command(name="bases", description="Show the Air Med bases missions leave from")
 async def bases_cmd(interaction: discord.Interaction) -> None:
-    lines = ["**Configured bases:**"]
-    for code, info in BASES_CONFIG.items():
-        lines.append(f"• `{code}` — {info.get('name', 'Unnamed base')}")
-    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    try:
+        await store.refresh_if_needed()
+    except Exception:
+        log.exception("Mission load for /bases failed")
+    bases = store.bases()
+    lines = ["**Bases with open Crew Hub missions:**" if crewhub.uses_crewhub() else "**Configured bases:**"]
+    for code, name in bases:
+        lines.append(f"• `{code}` — {name or 'Unnamed base'}")
+    if len(lines) == 1:
+        lines.append("None right now.")
+    await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
-@app_commands.command(name="reloadmissions", description="Force-reload the Google Sheets mission database")
+@app_commands.command(name="reloadmissions", description="Force-reload the missions from Crew Hub or the Google Sheets")
 async def reload_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.defer(thinking=True, ephemeral=True)
     try:
         await store.refresh_if_needed(force=True)
-        await interaction.followup.send(f"Reloaded **{len(store.missions)}** missions.", ephemeral=True)
+        note = f"\n⚠️ `{store.last_error}`" if store.last_error else ""
+        await interaction.followup.send(f"Reloaded **{len(store.missions)}** missions from {store.source}.{note}", ephemeral=True)
     except Exception as exc:
         await interaction.followup.send(f"Reload failed: `{exc}`", ephemeral=True)
 
@@ -1445,6 +1528,65 @@ async def wx_cmd(interaction: discord.Interaction, icao: str) -> None:
     await interaction.followup.send(embed=make_wx_embed(wx, requested))
 
 
+@app_commands.command(name="ferries", description="Aircraft on the Crew Hub Ferry Board that need moving")
+async def ferries_cmd(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(thinking=True)
+    try:
+        board = await asyncio.to_thread(crewhub.hub.board)
+    except crewhub.CrewHubError as exc:
+        await interaction.followup.send(f"I couldn't read the Ferry Board: {exc}", ephemeral=True)
+        return
+    ferries = board.get("ferries") or []
+    embed = discord.Embed(title="🛩️ Ferry Board", color=0x3498DB, url=crewhub.page_url("ops/ferries"))
+    if not ferries:
+        embed.description = "No aircraft need ferrying right now."
+    else:
+        lines = [crewhub.ferry_line(f) for f in ferries[:12]]
+        if len(ferries) > 12:
+            lines.append(f"…and {len(ferries) - 12} more on Crew Hub.")
+        embed.description = "\n".join(lines)[:4000]
+    embed.set_footer(text="Claim a leg on Crew Hub (Ferry Board) or in Flight Desk (Mission board > Ferry Board). Fly as far as you like; the next pilot picks it up from there.")
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Open the Ferry Board", url=crewhub.page_url("ops/ferries"), emoji="🛩️"))
+    await interaction.followup.send(embed=embed, view=view)
+
+
+@app_commands.command(name="stats", description="vAirMed mission totals from Crew Hub")
+@app_commands.describe(year="Year, for example 2026. Leave empty for this year.")
+async def stats_cmd(interaction: discord.Interaction, year: Optional[int] = None) -> None:
+    await interaction.response.defer(thinking=True)
+    try:
+        data = await asyncio.to_thread(crewhub.hub.stats, year)
+    except crewhub.CrewHubError as exc:
+        await interaction.followup.send(f"I couldn't read the stats: {exc}", ephemeral=True)
+        return
+    totals = data.get("totals") or {}
+    names = {m.get("key"): m.get("name") for m in data.get("measures") or []}
+    embed = discord.Embed(title=f"📊 vAirMed {data.get('year', year or '')} at a glance", color=0x57F287, url=crewhub.page_url("ops/stats"))
+    embed.add_field(name="Flights", value=str(totals.get("flights", 0)), inline=True)
+    embed.add_field(name="Hours", value=crewhub.hours(totals.get("minutes", 0)), inline=True)
+    embed.add_field(name="Missions", value=str(totals.get("missions", 0)), inline=True)
+    embed.add_field(name="Ferry legs", value=str(totals.get("ferry_legs", 0)), inline=True)
+    for key, name in names.items():
+        embed.add_field(name=short(name or key, 100), value=str(totals.get(key, 0)), inline=True)
+    leaders = data.get("leaders") or {}
+    top = []
+    for key, rows in leaders.items():
+        if rows:
+            top.append(f"{names.get(key, key)}: **{rows[0].get('ident')}** ({rows[0].get('total')})")
+    if top:
+        embed.add_field(name="Leaders", value="\n".join(top)[:1024], inline=False)
+    landings = data.get("landings") or {}
+    best = (landings.get("best") or [None])[0]
+    if best:
+        embed.add_field(name="Smoothest landing", value=f"**{best.get('ident')}** · {best.get('rate')} fpm at {best.get('airport')}", inline=False)
+    airports = data.get("airports") or []
+    if airports:
+        embed.add_field(name="Busiest airports", value=", ".join(f"{a.get('airport')} ({a.get('flights')})" for a in airports[:5]), inline=False)
+    embed.set_footer(text="Counted from accepted Crew Hub reports.")
+    await interaction.followup.send(embed=embed)
+
+
 bot.tree.add_command(dispatch_cmd)
 bot.tree.add_command(mission_cmd)
 bot.tree.add_command(missions_cmd)
@@ -1453,6 +1595,8 @@ bot.tree.add_command(sheetcheck_cmd)
 bot.tree.add_command(bases_cmd)
 bot.tree.add_command(reload_cmd)
 bot.tree.add_command(wx_cmd)
+bot.tree.add_command(ferries_cmd)
+bot.tree.add_command(stats_cmd)
 
 
 if __name__ == "__main__":

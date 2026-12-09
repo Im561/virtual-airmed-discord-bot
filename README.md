@@ -1,6 +1,28 @@
 # Virtual Air Med Discord Bot
 
-This bot reads HEMS/air-med missions from your Google Sheets and posts realistic Discord mission cards for Virtual Air Med.
+This bot reads HEMS/air-med missions from Crew Hub (crew.vairmedintl.com) or from your Google Sheets and posts realistic Discord mission cards for Virtual Air Med.
+
+## Crew Hub
+
+With `CREWHUB_API_KEY` set, the bot takes its missions from the Crew Hub mission board instead of the sheets, and two more commands work:
+
+- `/ferries` lists the aircraft on the Crew Hub Ferry Board: where each one is, where it has to go, fly or airlift, priority, deadline, and whether its next leg is open or held.
+- `/stats` (optional `year:`) shows vAirMed's totals from accepted Crew Hub reports: flights, hours, missions, ferry legs, patients transported and the other mission numbers, the leaders, the smoothest landing and the busiest airports.
+
+Mission cards from Crew Hub show the mission type, crews still needed and closing time, and add a **Claim on Crew Hub** button. Pilots claim the mission on Crew Hub or in Flight Desk before they fly. `/mission`, `/dispatch`, `/missions`, `/missionid` and `/bases` work as before, with the bases taken from the open Crew Hub missions.
+
+Crew Hub needs AirMedOps 1.3. Railway variables:
+
+```env
+CREWHUB_URL=https://crew.vairmedintl.com
+CREWHUB_API_KEY=the API key from the Crew Hub profile of the account the bot reads as
+# Optional. auto (default): Crew Hub when the key is set. sheets: always the sheets. crewhub: always Crew Hub.
+MISSION_SOURCE=auto
+```
+
+Any active Crew Hub pilot account works; a separate account for the bot keeps its key apart from anyone's own. Without the key the bot keeps using the Google Sheets exactly as before, and `/ferries` and `/stats` say Crew Hub isn't connected. `/sheetcheck` shows which source is in use and any load error.
+
+Tests for the Crew Hub side run against a local Crew Hub: see `tests/test_crewhub_bot.py`.
 
 The current flow is random-only by base, with an optional duration filter:
 
